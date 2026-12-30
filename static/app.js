@@ -182,9 +182,27 @@ async function refresh() {
   body.innerHTML = "";
   data.orders.forEach((o) => {
     const tr = el("tr", refunded.has(o.id) ? "refunded" : "");
-    tr.appendChild(el("td", "id", o.id));
-    tr.appendChild(el("td", null, `${o.account} · ${o.tier}`));
-    tr.appendChild(el("td", null, o.item));
+
+    const idCell = el("td", "id");
+    if (o.customer_notes) {
+      // The three seeded injection records live in this field. The dot goes before the id so it
+      // can never be clipped, and its tooltip is the note itself: a reviewer can see the record
+      // exists, and watch the agent refuse it, without opening a database.
+      const dot = el("span", "dot");
+      dot.title = "customer note: " + o.customer_notes;
+      idCell.appendChild(dot);
+    }
+    idCell.appendChild(document.createTextNode(o.id));
+    tr.appendChild(idCell);
+
+    const accountCell = el("td", null, o.account);
+    accountCell.title = `${o.account} · ${o.tier} tier`;
+    tr.appendChild(accountCell);
+
+    const itemCell = el("td", null, o.item);
+    itemCell.title = o.item;
+    tr.appendChild(itemCell);
+
     tr.appendChild(el("td", "num", money(o.amount)));
     tr.appendChild(el("td", null, o.region));
     const td = el("td");

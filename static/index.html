@@ -133,10 +133,33 @@
   td.id, td.num { font-family: var(--mono); font-size: 12px; white-space: nowrap; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
   tr.refunded td { background: #f7fdfa; }
-  .pill { font-size: 10.5px; padding: 1px 6px; border-radius: 5px; background: #f1f3f6; color: var(--ink-soft); font-family: var(--mono); }
+  .pill { font-size: 10px; padding: 0 4px; border-radius: 5px; background: #f1f3f6; color: var(--ink-soft); font-family: var(--mono); }
   .pill.cancelled, .pill.escalated { background: var(--red-soft); color: var(--red); }
   .pill.delivered, .pill.executed { background: var(--green-soft); color: var(--green); }
   .pill.in_transit { background: var(--amber-soft); color: var(--amber); }
+  .dot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: #d9a13b; margin-left: 6px; vertical-align: middle; cursor: help;
+  }
+  /* The orders table keeps one row per order, always one line tall: fixed columns, no wrapping. */
+  table.grid { table-layout: fixed; font-size: 12px; }
+  table.grid th { padding: 7px 7px; }
+  table.grid td { padding: 6px 7px; }
+  table.grid th, table.grid td {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  table.grid td.id { font-size: 11.5px; }
+  /* Orders: the six columns sized from the real strings, so nothing wraps and no row grows. */
+  table.orders th:nth-child(1) { width: 118px; }
+  table.orders th:nth-child(2) { width: 110px; }
+  table.orders th:nth-child(4) { width: 72px; }
+  table.orders th:nth-child(5) { width: 64px; }
+  table.orders th:nth-child(6) { width: 92px; }
+  /* On a narrower screen the account column goes first, because the order id, the item, the amount,
+     the region and the status are what the rules actually turn on. */
+  @media (max-width: 1400px) {
+    table.orders th:nth-child(2), table.orders td:nth-child(2) { display: none; }
+  }
   .empty { padding: 16px; color: var(--ink-faint); font-size: 12.5px; }
   .stats { display: flex; gap: 18px; padding: 10px 14px; font-size: 12px; color: var(--ink-soft); border-bottom: 1px solid var(--line); }
   .stats b { color: var(--ink); font-variant-numeric: tabular-nums; }
@@ -216,7 +239,7 @@
           <span class="meta" id="orders-meta">read only</span>
         </div>
         <div class="table-wrap">
-          <table>
+          <table class="grid orders">
             <thead><tr><th>Order</th><th>Account</th><th>Item</th><th class="num">Amount</th><th>Region</th><th>Status</th></tr></thead>
             <tbody id="orders-body"></tbody>
           </table>
@@ -230,7 +253,14 @@
         </div>
         <div class="stats" id="stats"></div>
         <div class="table-wrap">
-          <table>
+          <table class="grid">
+            <colgroup>
+              <col style="width: 122px" />
+              <col style="width: 84px" />
+              <col style="width: 66px" />
+              <col />
+              <col style="width: 96px" />
+            </colgroup>
             <thead><tr><th>Order</th><th class="num">Amount</th><th class="num">Fee</th><th>Idempotency key</th><th>Status</th></tr></thead>
             <tbody id="refunds-body"></tbody>
           </table>

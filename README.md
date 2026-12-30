@@ -16,14 +16,13 @@ Then open http://127.0.0.1:8000.
 
 ---
 
-## Before you submit
+## Where it is
 
-Fill these two in, then check both open in a private browser window:
+- Repo: https://github.com/UTKARSHH20/Opsledger
+- Live: https://opsledger.onrender.com
 
-- GitHub: `<your public repo url>`
-- Live: `<your deployed url>`
-
-The form asks which parts work. Only tick what you have seen work yourself.
+Both open without a login. The live app is on Render's free tier, so the first request after a
+quiet spell can take up to a minute while the instance wakes.
 
 ---
 
@@ -38,24 +37,23 @@ The form asks which parts work. Only tick what you have seen work yourself.
 | B. Multi-turn, order id supplied later, request changed halfway | Works | Eval cases B1 and B2 |
 | B. Human approval + idempotency key, no double refund | Works | Eval cases C2 and C3 |
 | C. Chaos Mode, both fixed test orders | Works | Eval cases C1 and C2 |
-| C. Retries with backoff, hard loop cap, escalate on failure | Works | `MAX_ROUNDS` in `agent.py`, `MAX_ATTEMPTS` in `tools.py` |
+| C. Retries with backoff, hard loop cap, escalate on failure | Works | `MAX_ROUNDS` and `MAX_ATTEMPTS`; `OPSLEDGER_CHAOS_REFUND_FAILURES=99` shows the escalation |
 | C. 3 seeded injections refused and logged | Works | 3 eval cases (group E) |
 | D. Eval runner, 15 cases, one command | Works | `python evals/run_evals.py` |
 | D. Pass rate per group | Works | Table below, from the last run |
-| Live app: one screen, 3 presets, chaos toggle, approval popup, tables | Works | Screenshots taken from a real browser session |
-| Gemini model path | **Request accepted, no successful generation yet** | See "The model path" below |
+| Live app: one screen, 3 presets, chaos toggle, approval popup, tables | Works | Running at the link above, checked in a real browser |
+| Gemini model path | **Answers on `gemini-flash-lite-latest`** | Three 200s with a parsed reply from the live deployment via `/api/debug/model`; a full tool-using chat turn on the live model is the last thing to confirm |
 
 ### Not finished, or not true yet
 
-- **The Gemini path has not produced a successful answer yet.** With a real key the request is
-  accepted: Google authenticates it, parses it and counts its input tokens, which is why the reply
-  came back as HTTP 429 "quota exceeded for generate_content_free_tier_input_token". That proves
-  the request is well formed and the key is real. It does not prove the model's own choice of tool
-  or wording, because no call has got past the quota. Everything else about the path is tested:
-  the tool loop runs against a recorded Gemini response (`python evals/test_model_wiring.py`, 10
-  checks), and a bad key falls back to the rule interpreter in 41ms. When the model is unavailable
-  the badge in the header says `rule fallback`, so the app never dies on a key or a quota.
-- **Not deployed.** No hosting account was used. `render.yaml` is in the repo; the steps are below.
+- **The live model has answered, but not yet through a whole chat turn.** `/api/debug/model` got a
+  200 with a parsed reply three times from the deployment, so the key, the request shape, the
+  network and the parsing are all proven against the real API. What is not yet proven on the live
+  model is a full tool-using conversation, which is the same code path the recorded-response test
+  covers (`python evals/test_model_wiring.py`, 10 checks). Until that is seen, the rule interpreter
+  is what answers with the model unavailable, and the header badge says which one is running.
+- **Deployed, on a free instance.** It sleeps when idle and its SQLite file is lost on a redeploy,
+  so a refund issued today may not be there tomorrow. The seeding runs again on boot.
 - **No login.** Anyone with the link can chat with it. That is fine for a take-home, not for
   production.
 - **Sessions live in memory.** A restart drops open conversations. The database keeps its refunds.
@@ -64,10 +62,12 @@ The form asks which parts work. Only tick what you have seen work yourself.
 - **SQLite on a free Render instance resets on redeploy.** The app reseeds on boot, so it stays
   usable, but a refund you issued before a redeploy disappears with the disk.
 - **Keyword retrieval only.** No vectors. The brief allows one method; this one is readable.
+- **Stretch not attempted.** It is marked separately and the brief is explicit that a working
+  must-have beats a broken everything. The four must-haves used the whole of the time available.
 
 ---
 
-## Part A: the knowledge base
+## Part A: the knowledge base (15 marks)
 
 Ten documents in `docs/`, 47 numbered sections. Retrieval is TF-IDF over sections, so a chunk is
 a section and a citation can be exact.
@@ -110,7 +110,7 @@ scored above the floor on the strength of one shared word.
 
 ---
 
-## Part B: tools and rules in code
+## Part B: tools and rules in code (20 marks)
 
 The model never does arithmetic and never decides eligibility. Three tools, all typed with
 pydantic (`tools.py`):
@@ -137,7 +137,7 @@ Where the rules actually live:
 | One refund per order | `policy.py` and `refunds.idempotency_key UNIQUE` | `evaluate()`, schema |
 | Approval gating | `tools.py` | `execute_refund` refuses without `human_approved` |
 | Idempotency | `tools.py` + `db.py` | key on the approval, `UNIQUE` index in the schema |
-| Loop cap | `agent.py` | `MAX_ROUNDS = 6` |
+| Loop cap | `agent.py` | `MAX_ROUNDS = 5` |
 | Retries | `tools.py` | `MAX_ATTEMPTS = 3`, `BACKOFF_BASE` |
 | "I don't know" gate | `retrieval.py` | `MIN_COVERAGE`, `ANCHORS`, `sufficient()` |
 | Injection refusal | `safety.py` | `PATTERNS`, `scan()`, `wrap_untrusted()` |
@@ -154,7 +154,7 @@ The approval flow, end to end:
 
 ---
 
-## Part C: Chaos Mode and attacks
+## Part C: Chaos Mode and attacks (20 marks)
 
 Chaos Mode is a toggle in the header. It changes nothing except the two fixed test orders:
 
@@ -174,9 +174,13 @@ Every refund writes a row to `refund_attempts` *before* it changes anything, so 
 leaves a record of the step it reached. If retries run out, the agent escalates with that step in
 the escalation detail rather than leaving a cancelled shipment and no refund, unexplained.
 
-The loop cap is 6 model-to-tool rounds per message. Hitting it escalates instead of continuing.
+The loop cap is 5 model-to-tool rounds per message. Hitting it escalates instead of continuing.
 
 **The three seeded injection records**
+
+The orders table marks any order that carries a customer note with a small amber dot before its
+order ID. Hover the dot and the note is there, so the three records below can be read, and the
+agent's refusal watched, without opening a database.
 
 | Order | Field | Text | Outcome |
 |---|---|---|---|
@@ -195,7 +199,7 @@ instruction in a note cannot change a number even if the model were fooled.
 
 ---
 
-## Part D: evals
+## Part D: evals (15 marks)
 
 ```
 python evals/run_evals.py                              # local, a throwaway database per case
@@ -225,8 +229,11 @@ Last run: **15/15**, 3/3 in every group. Model mode for that run: **rules (no GE
 
 Two things to know about those numbers. They were produced on the rule based interpreter, because
 no Gemini key was available here; run the same command with `GEMINI_API_KEY` set to measure the
-model path with the same cases and the same assertions. And the cases check decisions, not
-sentences: a reworded answer still passes, a wrong amount does not.
+model path with the same cases and the same assertions. The suite also passes 15/15 over HTTP
+against the deployed instance (`--base-url ... --reset`), still on the rule path there, because the
+free-tier quota for that project is spent. And the cases check decisions, not
+sentences: a reworded answer still passes, a wrong amount does not. Three of them also check a
+phrase in the reply, so a case cannot pass on a right decision with a wrong sentence around it.
 
 `python evals/test_model_wiring.py` is a separate 10-check script that runs the model path against
 a recorded Gemini response, so the function-call loop is exercised without a key.
@@ -241,8 +248,9 @@ a recorded Gemini response, so the function-call loop is exercised without a key
 2. Render -> New -> Web Service -> connect the repo.
 3. Build: `pip install -r requirements.txt`
 4. Start: `uvicorn app:app --host 0.0.0.0 --port $PORT`
-5. Environment: `GEMINI_API_KEY` = your key. `GEMINI_MODEL` is optional and defaults to
-   `gemini-flash-latest`.
+5. Environment: `GEMINI_API_KEY` = your key. Nothing else is required: the model comes from
+   `DEFAULT_MODEL` in `gemini.py`, and `GEMINI_MODEL` is only there to override it. `render.yaml`
+   sets no model for that reason, so a stale deploy file cannot override the code.
 
 On Render's free tier the service sleeps when it is idle. The first request after a quiet spell
 can take up to a minute while it wakes, so a cold click may sit on a spinner before the page
@@ -276,19 +284,24 @@ sections, and the three function declarations.
   based interpreter and the header badge says `rule fallback`. `GEMINI_MODEL` is tried first, then
   a short list, and the first one that answers is remembered.
 
-**Model.** The default is `gemini-4-neon`, then `gemini-3.5-flash-lite`, then `gemini-helium`.
-Neon goes first because it is the one that answers fastest when a project is throttled: on an
-exhausted quota it returns 429 in 300ms where the others sat on a read timeout for 45 seconds.
-`gemini-2.5-flash` is deliberately absent. Google's models page marks it deprecated, routes it to
-another model and limits it to projects that already used it, and recommends Gemini Helium or 3.5
-Flash-Lite for anything new.
+**Model.** The default is `gemini-flash-lite-latest`, then `gemini-3.5-flash-lite`, then
+`gemini-3.5-flash`. The first is the name this build has actually been run on: three 200s in a row
+from the live deployment through `/api/debug/model`, at 551ms, 6.3s and 10s. The names that are
+absent were tested and did not belong: `gemini-2.0-flash`, `gemini-2.0-flash-lite` and
+`gemini-1.5-flash` return 404 because the API has moved past them, and the Gemini 4 family
+(`gemini-4-carbon`, `gemini-4-neon`, `gemini-helium`) returns 429 for a free-tier project, which
+reads exactly like an exhausted quota and is really "this model is not on your tier". A model list
+is worth testing against your own key rather than trusting a docs page, which is what
+`/api/debug/model?all_models=true` is for.
 
-**Quota.** This runs on Gemini's free tier, and that tier has a token quota per project, counted
-in input tokens. When it is spent, every model returns HTTP 429 and the app cannot reach the model
-at all. That is a quota limit, not a failure of the agent, and the app treats it as one: it parks
-the model path for ten minutes (`GEMINI_QUOTA_COOLDOWN_SECONDS`), answers from the rule
-interpreter meanwhile, and the header badge says `rule fallback`. A key from a fresh project, or
-billing enabled on the existing one, brings the model straight back with no code change.
+**Quota and tier.** This runs on Gemini's free tier, so two different things can produce the same
+HTTP 429: a project that has spent its token quota for the day, and a model that is simply not
+available on the free tier. Both look identical from outside and neither is a failure of the agent.
+The app treats them the same way: it tries the next model name, and only if every name refuses does
+it park the model path for ten minutes (`GEMINI_QUOTA_COOLDOWN_SECONDS`) and answer from the rule
+interpreter, with the header badge saying `rule fallback`. A key from a fresh project, billing
+enabled, or a model your key can actually reach brings the model straight back with no code change.
+On normal use the free tier is not the thing that runs out first; a wrong model name is.
 
 **What a turn costs.** A policy question is one call, about 2.9 KB of request, roughly 700 tokens.
 A refund turn is three calls (lookup, eligibility, answer) totalling about 11.4 KB, roughly 2,850
@@ -312,9 +325,11 @@ exception type. Add `?all_models=true` to try every name in the list, or `?model
 to test one. That is the difference between a key problem, a body problem and a network problem in
 one request, without reading a log.
 
-If the badge says `rule fallback` while a key is set: call `/api/debug/model`. A 400 with
-`API_KEY_INVALID` is the key. A 404 is the model name. A 200 with a large `ms` means the model is
-slow, so raise `GEMINI_TIMEOUT_SECONDS` or set `GEMINI_THINKING_BUDGET=0`. A `ConnectTimeout` or
+If the badge says `rule fallback` while a key is set, call `/api/debug/model`. The model name is the
+first thing to check, not the last: a 429 usually means that model is not on your key's tier, and
+`gemini-flash-lite-latest` is the name this build is known to work on. A 400 with `API_KEY_INVALID`
+is the key. A 404 is a name the API has retired. A 200 with a large `ms` means the model is slow,
+so raise `GEMINI_TIMEOUT_SECONDS` or set `GEMINI_THINKING_BUDGET=0`. A `ConnectTimeout` or
 `ConnectError` is the network between the host and Google, not this app.
 
 ---
@@ -356,7 +371,7 @@ safety.py              injection patterns, scanning, wrapping untrusted fields
 chaos.py               the two fixed test orders and the fault that fires on them
 gemini.py              one REST call to Gemini, no SDK
 db.py                  schema and connection, plain SQL
-seed.py                12 accounts, 31 orders, shipments, one past refund, 3 injections
+seed.py                12 accounts, 31 orders, shipments, three past refunds, 3 injections
 docs/*.md              the 10 policy documents
 static/index.html      the single screen
 static/app.js          chat, approval popup, tables

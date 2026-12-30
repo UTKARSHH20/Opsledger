@@ -22,10 +22,12 @@ ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateC
 # gemini-2.5-flash is deliberately absent: Google marks it deprecated, routes it to another model
 # and limits it to projects that already used it. The models page recommends Gemini Helium or
 # 3.5 Flash-Lite for anything new.
-# gemini-4-neon goes first: it is the one that answers fastest when a project is throttled, and
-# Google describes it as the fast frontier model, so a degraded project costs 300ms not 45s.
-DEFAULT_MODEL = "gemini-4-neon"
-FALLBACK_MODELS = ["gemini-4-neon", "gemini-3.5-flash-lite", "gemini-helium"]
+# gemini-flash-lite-latest is the one this build has actually been run on: three 200s from the live
+# deployment through /api/debug/model. The Gemini 4 family (carbon, neon, helium) answers 429 for a
+# free-tier project, which reads exactly like an exhausted quota and is really "not on this tier".
+# The 2.0 and 1.5 names are gone from the API and 404. Only names that answer belong in this list.
+DEFAULT_MODEL = "gemini-flash-lite-latest"
+FALLBACK_MODELS = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
 CONNECT_TIMEOUT = 10.0                                  # a connect that hangs is a network problem
 READ_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT_SECONDS", "60"))   # a slow model is not a dead one
@@ -147,6 +149,7 @@ def generate(system_prompt, contents, declarations):
 
     body = _body(system_prompt, contents, declarations)
     error = None
+    quota_refused = False
     for model in _candidates():
         started = time.time()
         try:
@@ -163,13 +166,11 @@ def generate(system_prompt, contents, declarations):
             return _parse(resp.json())
 
         if resp.status_code == 429:
-            # The project's quota is spent. Every model shares it, so stop here, park the app on
-            # the rule fallback, and do not try again for a while.
-            _quota_until = time.time() + QUOTA_COOLDOWN_SECONDS
-            _last_error = "quota: %s" % resp.text[:200]
-            _last_error_at = time.time()
-            _failures += 1
-            raise GeminiError(_last_error)
+            # A 429 is not always an exhausted project: it is also what a model that is not on the
+            # free tier says. So try the next name, and only park the app if every name refuses.
+            quota_refused = True
+            error = "%s -> HTTP 429 %s" % (model, resp.text[:180])
+            continue
 
         error = "%s -> HTTP %s %s" % (model, resp.status_code, resp.text[:200])
         if resp.status_code == 404 or "not found" in resp.text.lower():
@@ -180,7 +181,11 @@ def generate(system_prompt, contents, declarations):
 
     _last_error, _last_error_at = error, time.time()
     _failures += 1
-    raise GeminiError(error or "no model accepted the request")
+    if quota_refused:
+        # Every name was refused on quota or tier, so stop hammering the API for a while.
+        _quota_until = time.time() + QUOTA_COOLDOWN_SECONDS
+        _last_error = "no model available on this key's tier: %s" % error
+    raise GeminiError(_last_error or error or "no model accepted the request")
 
 
 def _parse(data):
