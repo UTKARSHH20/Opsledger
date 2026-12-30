@@ -27,6 +27,7 @@ import retrieval
 import safety
 import tools
 
+BLOCKED_EXECUTIONS = 0     # refund executions refused because they came from a chat turn
 MAX_ROUNDS = 5          # hard cap on model <-> tool rounds inside one user message
 HISTORY_TURNS = 3       # how many past messages are replayed to the model
 HISTORY_CHARS = 500     # and how much of each one
@@ -159,6 +160,24 @@ def _tool_log(results):
 
 
 # --------------------------------------------------------------------------- the wording
+def _dispatch_from_model(session, call):
+    """A chat turn may read and assess. It may not move money.
+
+    The refund executor is reachable from exactly one place: POST /api/approve, after a human has
+    clicked. If a model asks for it here, the call is not dispatched at all, the attempt is logged
+    loudly and the model is told why, so it words the approval instead of a refund.
+    """
+    global BLOCKED_EXECUTIONS
+    if call["name"] == "execute_refund":
+        BLOCKED_EXECUTIONS += 1
+        print("BLOCKED execute_refund on a chat turn (order %s): the approval gate is the only "
+              "route to a refund" % (call.get("args") or {}).get("order_id"), flush=True)
+        return {"ok": False, "blocked": True, "error": "approval_required",
+                "detail": "A refund is executed only when a human approves it. This turn offers the "
+                          "approval; it does not spend it."}
+    return tools.dispatch(session, call["name"], call["args"])
+
+
 def _word_with_model(session, text, retrieved, planned):
     """Ask the model to word the answer. Returns (reply, results, tool_calls, hit_loop_cap)."""
     interp = interpreter_llm.LLMInterpreter(session, text, retrieved, planned=planned)
@@ -181,7 +200,7 @@ def _word_with_model(session, text, retrieved, planned):
 
         results = []
         for call in payload:
-            result = tools.dispatch(session, call["name"], call["args"])
+            result = _dispatch_from_model(session, call)
             tool_calls.append({"name": call["name"], "args": call["args"], "ok": bool(result.get("ok")),
                                "attempts": result.get("attempts", 1), "error": result.get("error")})
             results.append((call, result))
@@ -237,6 +256,28 @@ def _pin_numbers(reply, assessment):
         # goes first, so a reader meets the right number before the wrong one.
         return ("That is not the figure that applies. " + line + " " + reply.strip()).strip(), True
     return (reply.rstrip() + " " + line).strip(), True
+
+
+TOOL_TAG_RE = re.compile(r"\s*\[(?:lookup_order|check_refund_eligibility|execute_refund|search_policy|"
+                         r"get_policy_document|escalate_to_human|escalate)\]")
+FOREIGN_MONEY_RE = re.compile(r"\$\s?\d|\bUSD\b|\bdollars?\b", re.IGNORECASE)
+
+
+def _strip_tool_tags(reply):
+    """The prompt labels each tool result with the tool's name, and the model sometimes copies that
+    label into the answer as if it were a citation. Only a document section is a citation."""
+    return re.sub(r"\s{2,}", " ", TOOL_TAG_RE.sub("", reply or "")).strip()
+
+
+def _drop_foreign_money(reply):
+    """Every price in this catalogue is in rupees, so a dollar figure in the prose is a model
+    artefact and always the wrong number. Drop the sentence that carries it rather than print a
+    second, contradicting price next to the engine's figure."""
+    if not reply or "\u20b9" not in reply:
+        return reply
+    sentences = re.split(r"(?<=[.!?])\s+", reply)
+    kept = [sentence for sentence in sentences if not FOREIGN_MONEY_RE.search(sentence)]
+    return " ".join(kept).strip() if len(kept) != len(sentences) else reply
 
 
 def _allowed_citations(retrieved, results):
@@ -370,8 +411,15 @@ def run_turn(session, text):
     # --- a refund that failed must be reported with the state it left behind ---
     failed_refund = None
     failed_order = None
+    refused_execution = None
     for call, result in history:
         if call["name"] == "execute_refund" and not result.get("ok"):
+            if result.get("blocked") or result.get("error") in ("approval_required", "approval_mismatch"):
+                # The gate working, not a broken service: something tried to move money before a
+                # human clicked approve and was told no. That must not become an escalation and
+                # must not overwrite the answer that offers the approval.
+                refused_execution = result
+                continue
             failed_refund, failed_order = result, call["args"].get("order_id")
     if failed_refund is not None:
         state = failed_refund.get("attempt_state") or {}
@@ -393,10 +441,13 @@ def run_turn(session, text):
         for flag in result.get("injection_flags") or []:
             injection.append({"source": "customer_notes", "pattern": flag})
 
+    reply = _drop_foreign_money(_strip_tool_tags(reply))
     reply, citations = _clean_citations(reply, _allowed_citations(retrieved, history),
                                         append_missing=not reply.rstrip().endswith("?"))
 
     overrides = []
+    if refused_execution is not None:
+        overrides.append("execute_refund blocked on a chat turn: the approval gate is the only route")
 
     # The numbers come from policy.py, not from the model's prose.
     if assessment and assessment.get("reason_code"):

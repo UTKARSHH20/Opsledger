@@ -231,6 +231,7 @@ def main():
             failures = ["exception: %s: %s" % (type(exc).__name__, exc)]
         results.append({"id": case["id"], "group": case["group"], "about": case["about"],
                         "passed": not failures, "failures": failures,
+                        "modes": [t.get("mode", "?") for t in run["turns"]],
                         "replies": [t.get("reply", "") for t in run["turns"]] if args.show_replies else []})
 
     print("\nOpsLedger evals | target: %s | model mode: %s (%s)\n"
@@ -243,12 +244,20 @@ def main():
             print("   %-3s %s  %s" % (row["id"], "PASS" if row["passed"] else "FAIL", row["about"]))
             for failure in row["failures"]:
                 print("        - %s" % failure)
+            if "rules" in row.get("modes", []) and mode == "gemini":
+                print("        ! a turn here was served by the rule fallback (modes: %s): the model "
+                      "call failed on that turn" % ",".join(row["modes"]))
             for reply in row.get("replies", []):
                 print("        > %s" % reply.replace("\n", " ")[:300])
         print("")
 
     total = sum(1 for r in results if r["passed"])
     print("Overall: %d/%d cases passed (%.0f%%)\n" % (total, len(results), 100.0 * total / max(len(results), 1)))
+    modes = [m for r in results for m in r.get("modes", [])]
+    if modes:
+        from_model = sum(1 for m in modes if m == "gemini")
+        print("Turns served by the model: %d/%d (%s)\n"
+              % (from_model, len(modes), ",".join(sorted(set(modes)))))
 
     with open(os.path.join(ROOT, "evals", "last_run.json"), "w") as handle:
         json.dump({"target": args.base_url or "local", "mode": mode, "model": model,

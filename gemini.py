@@ -35,12 +35,14 @@ RETRY_ON_TIMEOUT = 1        # one fresh attempt, then the rule fallback
 COOLDOWN_SECONDS = int(os.environ.get("GEMINI_COOLDOWN_SECONDS", "60"))
 MAX_COOLDOWN_SECONDS = 900        # after repeated failures, stop paying the timeout every minute
 QUOTA_COOLDOWN_SECONDS = int(os.environ.get("GEMINI_QUOTA_COOLDOWN_SECONDS", "600"))
+UNAVAILABLE_COOLDOWN_SECONDS = int(os.environ.get("GEMINI_UNAVAILABLE_COOLDOWN_SECONDS", "20"))
 
 _working_model = None
 _last_error = None
 _last_error_at = 0.0
 _failures = 0
 _quota_until = 0.0
+_unavailable_until = 0.0
 
 
 def _cooldown():
@@ -77,6 +79,8 @@ def should_attempt():
         return False
     if time.time() < _quota_until:
         return False          # the project's free-tier quota is spent; do not hammer it
+    if time.time() < _unavailable_until:
+        return False          # the model just said it is overloaded; let it settle for a moment
     if _last_error and (time.time() - _last_error_at) < _cooldown():
         return False
     return True
@@ -87,6 +91,8 @@ def mode():
     if not enabled():
         return "rules"
     if time.time() < _quota_until:
+        return "rules"
+    if time.time() < _unavailable_until:
         return "rules"
     if _last_error and (time.time() - _last_error_at) < _cooldown():
         return "rules"
@@ -103,6 +109,7 @@ def status():
         if (_last_error and enabled()) else 0,
         "failures_since_success": _failures,
         "quota_cooldown_remaining": max(0, int(_quota_until - time.time())),
+        "unavailable_cooldown_remaining": max(0, int(_unavailable_until - time.time())),
         "connect_timeout": CONNECT_TIMEOUT,
         "read_timeout": READ_TIMEOUT,
     }
@@ -144,13 +151,14 @@ def _post(model, body, read_timeout):
 
 def generate(system_prompt, contents, declarations):
     """Return {"text": str, "function_calls": [{"name","args"}]}. Raises GeminiError."""
-    global _working_model, _last_error, _last_error_at, _failures, _quota_until
+    global _working_model, _last_error, _last_error_at, _failures, _quota_until, _unavailable_until
     if not enabled():
         raise GeminiError("GEMINI_API_KEY is not set")
 
     body = _body(system_prompt, contents, declarations)
     error = None
     quota_refused = False
+    unavailable = False
     for model in _candidates():
         started = time.time()
         resp = None
@@ -188,11 +196,21 @@ def generate(system_prompt, contents, declarations):
         error = "%s -> HTTP %s %s" % (model, resp.status_code, resp.text[:200])
         if resp.status_code == 404 or "not found" in resp.text.lower():
             continue          # model name is wrong or retired: try the next one
+        if resp.status_code >= 500:
+            # 503 UNAVAILABLE is "this model is experiencing high demand", which passes. Trying the
+            # next name is cheaper than losing the turn to the rule fallback.
+            unavailable = True
+            continue
         _last_error, _last_error_at = error, time.time()
         _failures += 1
         raise GeminiError(error)
 
     _last_error, _last_error_at = error, time.time()
+    if unavailable and not quota_refused:
+        # Overload is not a reason to sit out a minute: every name was busy, so wait a few seconds
+        # and try again on the next turn. The turn itself still falls back to the rules.
+        _unavailable_until = time.time() + UNAVAILABLE_COOLDOWN_SECONDS
+        raise GeminiError(_last_error or error or "every model was unavailable")
     _failures += 1
     if quota_refused:
         # Every name was refused on quota or tier, so stop hammering the API for a while.

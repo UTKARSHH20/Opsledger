@@ -17,7 +17,7 @@ import gemini
 import retrieval
 
 BASE = Path(__file__).parent
-BUILD = "plan-2"          # bumped when the shape of the agent changes; /api/healthz reports it
+BUILD = "plan-5"          # bumped when the shape of the agent changes; /api/healthz reports it
 app = FastAPI(title="OpsLedger")
 SESSIONS = {}
 
@@ -210,4 +210,5 @@ def healthz():
         "model_error": gemini.last_error(),
         "cooldown_remaining": gemini.status()["cooldown_remaining"],
         "loop_cap": agent.MAX_ROUNDS,
+        "blocked_executions": agent.BLOCKED_EXECUTIONS,
     }

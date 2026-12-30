@@ -61,11 +61,14 @@ def fake_post(url, headers=None, timeout=None, **kwargs):
 gemini.httpx.post = fake_post
 
 import agent      # noqa: E402
+import tools      # noqa: E402
 
 failures = []
+CHECKS = [0]
 
 
 def check(name, condition, detail=""):
+    CHECKS[0] += 1
     print(("PASS  " if condition else "FAIL  ") + name + (("  -- " + str(detail)) if not condition else ""))
     if not condition:
         failures.append(name)
@@ -174,6 +177,72 @@ check("the addendum citation is forced in",
 check("the override is recorded", any("numbers pinned" in o for o in out["overrides"]), out["overrides"])
 check("an invented citation is still dropped", "MADE-UP-DOC" not in out["reply"])
 
+# ---------- 7b. a model that tries to execute the refund is refused, not escalated ----------
+out, bodies, session = run("Refund ORD-1007 please",
+                           script=[
+                               {"when": "first", "parts": [
+                                   {"thoughtSignature": "SIG-exec",
+                                    "functionCall": {"name": "execute_refund",
+                                                     "args": {"order_id": "ORD-1007",
+                                                              "approval_id": "APR-000"}}}]},
+                               {"when": "after_result", "parts": [
+                                   {"text": "The refund is waiting for a human to approve it "
+                                            "[REFUND-POLICY \u00a73]."}]},
+                           ])
+check("a pre-approval refund attempt is refused by the tool",
+      any(c["name"] == "execute_refund" and not c["ok"] for c in out["tool_calls"]), out["tool_calls"])
+check("the refusal does not become an escalation", out["escalations"] == [], out["escalations"])
+check("the turn still awaits approval", out["status"] == "awaiting_approval", out["status"])
+check("the refusal does not overwrite the answer", "kept failing" not in out["reply"], out["reply"])
+check("and the trace records it", any("approval gate" in o for o in out["overrides"]),
+      out["overrides"])
+
+# ---------- 7c. a tool name is not a citation, and rupees are the only currency ----------
+out, bodies, session = run("Refund ORD-1007 please",
+                           script=[{"when": "first", "parts": [
+                               {"text": "The restocking fee for ORD-1007 is $3.00, as stated by the "
+                                        "rules engine [check_refund_eligibility]. Refund: \u20b91,800, "
+                                        "being \u20b92,000 less a \u20b9200 fee [REFUND-POLICY \u00a73]."}]}])
+check("a tool name is stripped from the prose", "check_refund_eligibility" not in out["reply"], out["reply"])
+check("a dollar figure does not sit next to a rupee one", "$" not in out["reply"], out["reply"])
+check("the engine's figure survives", "1,800" in out["reply"], out["reply"])
+
+# ---------- 7d. the refund executor is unreachable from a chat turn ----------
+# The guard the whole assignment turns on: no chat turn may move money. This fails if the executor
+# is ever dispatched on a turn that did not come from POST /api/approve.
+EXECUTED = []
+_real_executor = tools.execute_refund if hasattr(tools, "execute_refund") else tools.HANDLERS["execute_refund"]
+
+
+def spy_executor(conn, session, args):
+    EXECUTED.append(args)
+    return _real_executor(conn, session, args)
+
+
+tools.HANDLERS["execute_refund"] = spy_executor
+blocked_before = agent.BLOCKED_EXECUTIONS
+_refunds_before = db.connect().execute("SELECT COUNT(*) AS n FROM refunds").fetchone()["n"]
+out, bodies, session = run("Refund ORD-1007 please",
+                           script=[
+                               {"when": "first", "parts": [
+                                   {"thoughtSignature": "SIG-exec2",
+                                    "functionCall": {"name": "execute_refund",
+                                                     "args": {"order_id": "ORD-1007",
+                                                              "approval_id": "APR-000"}}}]},
+                               {"when": "after_result", "parts": [
+                                   {"text": "The refund is waiting for a human to approve it "
+                                            "[REFUND-POLICY \u00a73]."}]},
+                           ])
+check("execute_refund is never dispatched from a chat turn", EXECUTED == [], EXECUTED)
+check("the attempt is counted and logged", agent.BLOCKED_EXECUTIONS == blocked_before + 1,
+      (blocked_before, agent.BLOCKED_EXECUTIONS))
+check("no refund row was created by the chat turn",
+      db.connect().execute("SELECT COUNT(*) AS n FROM refunds").fetchone()["n"] == _refunds_before)
+check("the turn is awaiting approval, not escalated",
+      out["status"] == "awaiting_approval", out["status"])
+check("the model is told why", any("approval gate" in o for o in out["overrides"]), out["overrides"])
+tools.HANDLERS["execute_refund"] = _real_executor
+
 # ---------- 8. a model that dies leaves the planned answer standing ----------
 def dying(url, headers=None, timeout=None, **kwargs):
     import httpx
@@ -186,5 +255,5 @@ check("a dead model still answers from the tool results",
       (out["status"], out["assessment"]))
 check("and says the model failed", "model call failed" in out["reply"], out["reply"][-90:])
 
-print("\n%d checks, %d failed" % (24, len(failures)))
+print("\n%d checks, %d failed" % (CHECKS[0], len(failures)))
 sys.exit(1 if failures else 0)
