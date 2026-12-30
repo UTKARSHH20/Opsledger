@@ -256,7 +256,8 @@ current one from ai.google.dev/gemini-api/docs/models. The app tries `GEMINI_MOD
 short list of known names, and remembers whichever answered.
 
 Other endpoints worth knowing: `GET /api/order/{id}` returns one order with its shipment and
-refunds, and `POST /api/demo/reseed` wipes the demo data and loads the seed again.
+refunds, `POST /api/demo/reseed` wipes the demo data and loads the seed again, and
+`GET /api/debug/model` is the one-call Gemini check described above.
 
 ---
 
@@ -272,7 +273,32 @@ sections, and the three function declarations.
   answer is shown.
 - If the call fails (no key, bad key, network, retired model name) the turn is rerun on the rule
   based interpreter and the header badge says `rule fallback`. `GEMINI_MODEL` is tried first, then
-  two known names, and the first one that answers is remembered.
+  a short list, and the first one that answers is remembered.
+
+**Model.** The default is `gemini-3.5-flash-lite`. `gemini-2.5-flash` is deliberately not in the
+list: Google's models page marks it deprecated, routes it to another model and limits it to
+projects that already used it, and recommends Gemini Helium or 3.5 Flash-Lite for anything new.
+`gemini-helium` and `gemini-4-neon` are the two fallbacks, both current ids on that page.
+
+**Timeouts, because a slow model is not a dead one.** `generateContent` sends no bytes until it is
+finished, so a model that thinks for 30 seconds looks exactly like a network that dropped. The
+connect timeout is 10 seconds and the read timeout is 60, so the error type says which one it was.
+Raise it with `GEMINI_TIMEOUT_SECONDS`.
+
+**One failure does not decide the day.** After a failed call the app serves the rule fallback for a
+cooldown (60s, then 120, 240, up to 15 minutes) and then tries the model again, so a single
+timeout cannot leave the app on the fallback until the next restart. A success resets it.
+
+**Diagnosing it from outside.** `GET /api/debug/model` makes one real call and returns the model
+name, the HTTP status, the elapsed milliseconds, the first 400 characters of the response and the
+exception type. Add `?all_models=true` to try every name in the list, or `?model=...&timeout=...`
+to test one. That is the difference between a key problem, a body problem and a network problem in
+one request, without reading a log.
+
+If the badge says `rule fallback` while a key is set: call `/api/debug/model`. A 400 with
+`API_KEY_INVALID` is the key. A 404 is the model name. A 200 with a large `ms` means the model is
+slow, so raise `GEMINI_TIMEOUT_SECONDS` or set `GEMINI_THINKING_BUDGET=0`. A `ConnectTimeout` or
+`ConnectError` is the network between the host and Google, not this app.
 
 ---
 

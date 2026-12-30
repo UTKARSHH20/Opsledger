@@ -155,7 +155,7 @@ def run_turn(session, text):
         return _response(session, "abstained", reply, escalations=[escalation])
 
     # --- pick the interpreter -------------------------------------------------
-    use_model = gemini.enabled()
+    use_model = gemini.should_attempt()
     if use_model:
         interp = interpreter_llm.LLMInterpreter(session, text, retrieved)
         session.last_mode = "gemini"

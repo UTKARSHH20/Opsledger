@@ -123,9 +123,7 @@ def state():
         conn.close()
     return {"orders": orders, "refunds": refunds, "escalations": escalations,
             "refund_attempts": attempts, "counts": counts,
-            "mode": gemini.mode(),
-            "model": gemini.model_name() if gemini.mode() == "gemini" else None,
-            "model_error": gemini.last_error()}
+            **gemini.status()}
 
 
 @app.get("/api/order/{order_id}")
@@ -181,6 +179,17 @@ def demo_reseed():
     return {"reseeded": True, **counts}
 
 
+@app.get("/api/debug/model")
+def debug_model(model: str = "", timeout: float = 45.0, all_models: bool = False):
+    """One real call to Gemini, with the status, the time it took and the first 400 characters back.
+
+    This exists because a read timeout, a bad model name, a bad key and a bad request body all look
+    the same from the outside. Add ?all_models=true to try every name in the fallback list.
+    """
+    return gemini.probe(model=model or None, read_timeout=min(max(timeout, 5.0), 120.0),
+                        all_models=all_models)
+
+
 @app.get("/api/healthz")
 def healthz():
     conn = db.connect()
@@ -195,7 +204,8 @@ def healthz():
         "policy_documents": len({c["doc"] for c in retrieval.CHUNKS}),
         "policy_sections": len(retrieval.CHUNKS),
         "model_mode": gemini.mode(),
-        "model": gemini.model_name() if gemini.mode() == "gemini" else None,
+        "model": gemini.model_name() if gemini.enabled() else None,
         "model_error": gemini.last_error(),
+        "cooldown_remaining": gemini.status()["cooldown_remaining"],
         "loop_cap": agent.MAX_ROUNDS,
     }

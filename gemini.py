@@ -1,20 +1,46 @@
 """One REST call path to Gemini. No SDK, no framework: a single POST to generateContent.
 
-GEMINI_MODEL defaults to the rolling Flash alias, so a retired model name cannot break the
-deployment. If the API says the model does not exist we try the next known name once and
-remember which one worked.
+Three things this file is careful about, all of them learned the hard way:
+
+  * A slow model is not a dead model. generateContent sends no bytes until it is finished, so a
+    read timeout looks exactly like a network failure. The read timeout here is long and the
+    connect timeout is short, so the error type tells you which one it was.
+  * One failure does not decide the day. After a failure the app serves from the rule fallback
+    for a cooldown, then tries the model again.
+  * Model names go stale. GEMINI_MODEL is tried first, then a short list, and the first one that
+    answers is remembered. Names below are the ones ai.google.dev/gemini-api/docs/models lists as
+    current for new projects as of 30 December 2026.
 """
 import json
 import os
+import time
 
 import httpx
 
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
-FALLBACK_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-4-neon", "gemini-helium"]
-TIMEOUT_SECONDS = 30
+
+# gemini-2.5-flash is deliberately absent: Google marks it deprecated, routes it to another model
+# and limits it to projects that already used it. The models page recommends Gemini Helium or
+# 3.5 Flash-Lite for anything new.
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-neon"]
+
+CONNECT_TIMEOUT = 10.0                                  # a connect that hangs is a network problem
+READ_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT_SECONDS", "60"))   # a slow model is not a dead one
+COOLDOWN_SECONDS = int(os.environ.get("GEMINI_COOLDOWN_SECONDS", "60"))
+MAX_COOLDOWN_SECONDS = 900        # after repeated failures, stop paying the timeout every minute
 
 _working_model = None
 _last_error = None
+_last_error_at = 0.0
+_failures = 0
+
+
+def _cooldown():
+    """60s, then 2 minutes, then 4, up to 15. One bad model should not cost a slow turn per minute."""
+    if not _failures:
+        return COOLDOWN_SECONDS
+    return min(COOLDOWN_SECONDS * (2 ** (_failures - 1)), MAX_COOLDOWN_SECONDS)
 
 
 class GeminiError(Exception):
@@ -29,19 +55,45 @@ def enabled():
     return bool(api_key())
 
 
+def model_name():
+    return _working_model or (os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL).strip()
+
+
 def last_error():
     return _last_error
 
 
+def should_attempt():
+    """Whether to try the model on this turn. A recent failure means serve the fallback quickly,
+    then try again after the cooldown rather than staying on it all day."""
+    if not enabled():
+        return False
+    if _last_error and (time.time() - _last_error_at) < _cooldown():
+        return False
+    return True
+
+
 def mode():
-    """What the app is actually doing: gemini, or the rule fallback because there is no usable key."""
+    """What the app is doing right now: gemini, or the rule fallback and why."""
     if not enabled():
         return "rules"
-    return "rules" if _last_error else "gemini"
+    if _last_error and (time.time() - _last_error_at) < _cooldown():
+        return "rules"
+    return "gemini"
 
 
-def model_name():
-    return _working_model or (os.environ.get("GEMINI_MODEL") or FALLBACK_MODELS[0]).strip()
+def status():
+    return {
+        "mode": mode(),
+        "model": model_name() if enabled() else None,
+        "last_error": _last_error,
+        "cooldown_seconds": _cooldown(),
+        "cooldown_remaining": max(0, int(_cooldown() - (time.time() - _last_error_at)))
+        if (_last_error and enabled()) else 0,
+        "failures_since_success": _failures,
+        "connect_timeout": CONNECT_TIMEOUT,
+        "read_timeout": READ_TIMEOUT,
+    }
 
 
 def _candidates():
@@ -49,43 +101,68 @@ def _candidates():
     return [first] + [m for m in FALLBACK_MODELS if m != first]
 
 
-def generate(system_prompt, contents, declarations):
-    """Return {"text": str, "function_calls": [{"name","args"}]}. Raises GeminiError."""
-    global _working_model, _last_error
-    if not enabled():
-        raise GeminiError("GEMINI_API_KEY is not set")
-
+def _body(system_prompt, contents, declarations):
     body = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
         "tools": [{"functionDeclarations": declarations}],
-        "generationConfig": {"temperature": 0.2},
+        "generationConfig": {},
     }
+    # Temperature is ignored by the newer models and only sent when explicitly asked for, so a
+    # model that rejects it cannot break the call.
+    temperature = os.environ.get("GEMINI_TEMPERATURE")
+    if temperature:
+        body["generationConfig"]["temperature"] = float(temperature)
+    # Some models think before answering, which is slow and pointless for a support reply.
+    budget = os.environ.get("GEMINI_THINKING_BUDGET")
+    if budget:
+        body["generationConfig"]["thinkingConfig"] = {"thinkingBudget": int(budget)}
+    return body
 
-    last_error = None
+
+def _post(model, body, read_timeout):
+    return httpx.post(
+        ENDPOINT % model,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key()},
+        json=body,
+        timeout=httpx.Timeout(connect=CONNECT_TIMEOUT, read=read_timeout, write=CONNECT_TIMEOUT,
+                              pool=CONNECT_TIMEOUT),
+    )
+
+
+def generate(system_prompt, contents, declarations):
+    """Return {"text": str, "function_calls": [{"name","args"}]}. Raises GeminiError."""
+    global _working_model, _last_error, _last_error_at, _failures
+    if not enabled():
+        raise GeminiError("GEMINI_API_KEY is not set")
+
+    body = _body(system_prompt, contents, declarations)
+    error = None
     for model in _candidates():
+        started = time.time()
         try:
-            resp = httpx.post(
-                ENDPOINT % model,
-                headers={"Content-Type": "application/json", "x-goog-api-key": api_key()},
-                json=body,
-                timeout=TIMEOUT_SECONDS,
-            )
+            resp = _post(model, body, READ_TIMEOUT)
         except httpx.HTTPError as exc:
-            _last_error = "could not reach Gemini: %s" % exc
-            raise GeminiError(_last_error)
+            error = "%s: %s after %dms" % (type(exc).__name__, exc, (time.time() - started) * 1000)
+            _last_error, _last_error_at = error, time.time()
+            _failures += 1
+            raise GeminiError(error)
 
         if resp.status_code == 200:
             _working_model = model
-            _last_error = None
+            _last_error, _last_error_at, _failures = None, 0.0, 0
             return _parse(resp.json())
 
-        _last_error = "%s -> HTTP %s %s" % (model, resp.status_code, resp.text[:180])
+        error = "%s -> HTTP %s %s" % (model, resp.status_code, resp.text[:200])
         if resp.status_code == 404 or "not found" in resp.text.lower():
-            continue          # try the next model name
-        raise GeminiError(_last_error)
+            continue          # model name is wrong or retired: try the next one
+        _last_error, _last_error_at = error, time.time()
+        _failures += 1
+        raise GeminiError(error)
 
-    raise GeminiError(_last_error or "no model accepted the request")
+    _last_error, _last_error_at = error, time.time()
+    _failures += 1
+    raise GeminiError(error or "no model accepted the request")
 
 
 def _parse(data):
@@ -104,3 +181,50 @@ def _parse(data):
         elif "text" in part:
             text += part["text"]
     return {"text": text.strip(), "function_calls": calls}
+
+
+def probe(model=None, read_timeout=45.0, all_models=False):
+    """One real call, with everything needed to tell key from body from network.
+
+    Used by GET /api/debug/model, so the diagnosis does not need the server's logs.
+    """
+    contents = [{"role": "user", "parts": [{"text": "Reply with the single word: ready"}]}]
+    declarations = [{"name": "noop", "description": "Do nothing.", "parameters": {"type": "object", "properties": {}}}]
+    body = _body("You are a health check.", contents, declarations)
+    payload = json.dumps(body)
+
+    models = [model] if model else (_candidates() if all_models else [model_name()])
+    results = []
+    for name in models:
+        started = time.time()
+        entry = {"model": name}
+        try:
+            resp = _post(name, body, read_timeout)
+            entry["status"] = resp.status_code
+            entry["ms"] = int((time.time() - started) * 1000)
+            entry["body_excerpt"] = resp.text[:400]
+            if resp.status_code == 200:
+                try:
+                    parsed = _parse(resp.json())
+                    entry["parsed_text"] = parsed["text"][:120]
+                    entry["parsed_ok"] = True
+                except GeminiError as exc:
+                    entry["parsed_ok"] = False
+                    entry["parse_error"] = str(exc)[:200]
+        except Exception as exc:          # noqa: BLE001 - the whole point is to report it
+            entry["exception"] = type(exc).__name__
+            entry["detail"] = str(exc)[:300]
+            entry["ms"] = int((time.time() - started) * 1000)
+        results.append(entry)
+
+    return {
+        "key_present": enabled(),
+        "key_length": len(api_key()),
+        "request_bytes": len(payload),
+        "contents": len(contents),
+        "declarations": len(declarations),
+        "connect_timeout": CONNECT_TIMEOUT,
+        "read_timeout": read_timeout,
+        "thinking_budget": os.environ.get("GEMINI_THINKING_BUDGET"),
+        "results": results,
+    }
