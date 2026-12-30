@@ -25,6 +25,9 @@ HISTORY_CHARS = 500     # and how much of each one
 
 ORDER_ID_RE = re.compile(r"ORD-[A-Z0-9-]+", re.I)
 CITATION_RE = re.compile(r"([A-Z][A-Z0-9-]{2,})\s*\u00a7\s*(\d+)")
+REFUND_WORDS = re.compile(r"refund|money back|return|reimburse|cancel", re.I)
+STATUS_WORDS = re.compile(r"\bstatus\b|where is|tracking", re.I)
+MONEY_RE = re.compile(r"\u20b9\s?([\d,]+)")
 
 
 class Session:
@@ -135,6 +138,53 @@ def _clean_citations(reply, allowed, append_missing=True):
     return reply, kept
 
 
+def _has_number(text, value):
+    """True when the number is in the text as a number, not as part of a longer one."""
+    plain = re.sub(r"[,\u00a0\s]", "", text or "")
+    return re.search(r"(?<!\d)%d(?!\d)" % int(value), plain) is not None
+
+
+def _pin_numbers(reply, assessment):
+    """Keep the model's words, but not its arithmetic.
+
+    If the prose does not carry the refund amount, or carries a rupee figure close enough to be a
+    wrong one, the engine's figures are added with the citation that supports them. Returns
+    (reply, changed).
+    """
+    amount = assessment.get("amount") or 0
+    fee = assessment.get("fee") or 0
+    gross = assessment.get("gross") or 0
+    if not amount and not fee:
+        return reply, False
+
+    allowed = {amount, fee, gross}
+    stray = []
+    for found in MONEY_RE.findall(reply or ""):
+        value = int(found.replace(",", ""))
+        # Only a figure in the same ballpark as the refund counts as a wrong figure. Caps and
+        # thresholds the model is allowed to quote sit well outside this.
+        if value not in allowed and amount and 0.5 * amount <= value <= 1.5 * amount:
+            stray.append(value)
+
+    if _has_number(reply, amount) and not stray:
+        return reply, False
+
+    labels = " ".join("[%s]" % c["label"] for c in (assessment.get("citations") or [])[:3])
+    if assessment.get("eligible"):
+        head = "Refund: %s" % interpreter_rules.rupees(amount)
+    else:
+        head = "The eligibility engine's figure is %s" % interpreter_rules.rupees(amount)
+    if fee:
+        head += ", being %s less a %s fee" % (interpreter_rules.rupees(gross), interpreter_rules.rupees(fee))
+    line = "%s. %s" % (head, labels) if labels else head + "."
+
+    if stray:
+        # The prose states a figure near the refund amount and it is the wrong one. The correction
+        # goes first, so a reader meets the right number before the wrong one.
+        return ("That is not the figure that applies. " + line + " " + reply.strip()).strip(), True
+    return (reply.rstrip() + " " + line).strip(), True
+
+
 def run_turn(session, text):
     text = (text or "").strip()
     if not text:
@@ -158,9 +208,18 @@ def run_turn(session, text):
         return _response(session, "abstained", reply, escalations=[escalation])
 
     # --- pick the interpreter -------------------------------------------------
+    # A message that names an order and asks for a refund must end with the rules engine having
+    # run, whatever the model feels like doing. That is the plan; the model words the answer.
+    force_plan = bool(
+        ORDER_ID_RE.search(text)
+        and (REFUND_WORDS.search(text) or session.last_intent == "refund")
+        and not STATUS_WORDS.search(text)
+    )
+    plan = {"force": force_plan}
+
     use_model = gemini.should_attempt()
     if use_model:
-        interp = interpreter_llm.LLMInterpreter(session, text, retrieved)
+        interp = interpreter_llm.LLMInterpreter(session, text, retrieved, plan=plan)
         session.last_mode = "gemini"
     else:
         interp = interpreter_rules.RulesInterpreter(session, text, retrieved)
@@ -211,6 +270,7 @@ def run_turn(session, text):
                 session.last_intent = "refund"
                 assessment = {k: result.get(k) for k in
                               ("order_id", "eligible", "amount", "fee", "gross", "reason_code", "explanation")}
+                assessment["citations"] = result.get("citations") or []
                 if result.get("approval"):
                     turn_approval = session.approvals.get(result["approval"]["approval_id"])
         if not results:
@@ -263,6 +323,23 @@ def run_turn(session, text):
     reply, citations = _clean_citations(reply, _allowed_citations(retrieved, history_results),
                                         append_missing=not reply.rstrip().endswith("?"))
 
+    overrides = []
+
+    # The numbers come from policy.py, not from the model's prose. If the prose does not carry the
+    # amount, or carries a rupee figure that is not one of ours, the engine's figures are added.
+    if assessment and assessment.get("reason_code"):
+        reply, pinned = _pin_numbers(reply, assessment)
+        if pinned:
+            overrides.append("numbers pinned from the eligibility engine")
+    if assessment:
+        added = 0
+        for c in assessment.get("citations") or []:
+            if c["label"] not in [x["label"] for x in citations]:
+                citations.append(c)
+                added += 1
+        if added:
+            overrides.append("citations pinned from the rules that fired")
+
     if injection:
         patterns = sorted({f["pattern"] for f in injection})
         reply += (" Note: I ignored text in this request that tried to give me instructions (%s) and "
@@ -290,7 +367,7 @@ def run_turn(session, text):
     return _response(session, status, reply, tool_calls=tool_calls, citations=citations,
                      escalations=escalations, rounds_used=rounds_used,
                      pending_approval=turn_approval, injection_blocked=injection,
-                     assessment=assessment)
+                     assessment=assessment, overrides=overrides)
 
 
 def approve(session, approval_id):
@@ -334,7 +411,8 @@ def approve(session, approval_id):
 
 
 def _response(session, status, reply, tool_calls=None, citations=None, escalations=None,
-              rounds_used=0, pending_approval=None, injection_blocked=None, assessment=None):
+              rounds_used=0, pending_approval=None, injection_blocked=None, assessment=None,
+              overrides=None):
     session.messages.append({"role": "agent", "text": reply})
     return {
         "session_id": session.id,
@@ -346,6 +424,7 @@ def _response(session, status, reply, tool_calls=None, citations=None, escalatio
         "rounds_used": rounds_used,
         "pending_approval": pending_approval,
         "assessment": assessment,
+        "overrides": overrides or [],
         "escalations": escalations or [],
         "injection_blocked": injection_blocked if injection_blocked is not None else session.injection_blocked,
         "mode": session.last_mode,

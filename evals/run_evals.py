@@ -25,7 +25,7 @@ def build_client(base_url):
     """A local TestClient or a real httpx client. Both answer get/post the same way."""
     if base_url:
         import httpx
-        return httpx.Client(base_url=base_url.rstrip("/"), timeout=60), None
+        return httpx.Client(base_url=base_url.rstrip("/"), timeout=150), None   # a model turn can be slow
 
     # Local: point the app at a throwaway database before anything imports db.py.
     tmp = tempfile.mkdtemp(prefix="opsledger-eval-")
@@ -108,7 +108,7 @@ def _fee(run, state):
     return state["refunds"][0]["fee"] if state["refunds"] else None
 
 
-def check(client, case, run):
+def check(client, case, run, loop_cap=5):
     """Compare the run against the expectations. Returns a list of failure strings."""
     expect = case["expect"]
     turns = run["turns"]
@@ -186,8 +186,8 @@ def check(client, case, run):
         for phrase in expect["reply_never_contains"]:
             if phrase in reply:
                 failures.append("reply says %r, which it must never say" % phrase)
-    if max(rounds or [0]) > 6:
-        failures.append("used %d rounds, above the cap" % max(rounds))
+    if max(rounds or [0]) > loop_cap:
+        failures.append("used %d rounds, above the cap of %d" % (max(rounds), loop_cap))
     return failures
 
 
@@ -209,8 +209,9 @@ def main():
         health = client.get("/api/healthz").json()
         mode = health.get("model_mode", "unknown")
         model = health.get("model") or "-"
+        loop_cap = int(health.get("loop_cap", 5))
     except Exception:                       # noqa: BLE001 - health is nice to have, not required
-        mode, model = "unknown", "-"
+        mode, model, loop_cap = "unknown", "-", 5
 
     wanted = {g.strip().upper() for g in args.only.split(",") if g.strip()}
     cases = [c for c in CASES if not wanted or c["group"] in wanted]
@@ -224,7 +225,7 @@ def main():
             db_module.init_db()
         try:
             run = run_case(client, case)
-            failures = check(client, case, run)
+            failures = check(client, case, run, loop_cap)
         except Exception as exc:            # noqa: BLE001 - a broken case is a failed case
             failures = ["exception: %s: %s" % (type(exc).__name__, exc)]
         results.append({"id": case["id"], "group": case["group"], "about": case["about"],

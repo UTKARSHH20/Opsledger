@@ -26,11 +26,30 @@ SYSTEM_PROMPT = """You are OpsLedger, the support agent for an e-commerce operat
 
 
 class LLMInterpreter:
-    def __init__(self, session, text, retrieved):
+    def __init__(self, session, text, retrieved, plan=None):
         self.session = session
         self.text = text
         self.retrieved = retrieved
+        # The plan is decided in agent.py, not by the model: when a message names an order and asks
+        # for a refund, the two read tools must run before any prose. The model still words the
+        # answer, and it still chooses freely when there is no order to act on.
+        self.plan = plan or {}
         self.contents = []
+        self._started = False
+        self._called = set()
+
+    def _tool_config(self, results):
+        if not self.plan.get("force") or not gemini.tool_config_supported():
+            return None
+        if not self._started:
+            self._started = True
+            return {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup_order"]}}
+        last_call, last_result = (results[-1] if results else (None, None))
+        if (last_call and last_call["name"] == "lookup_order" and last_result.get("ok")
+                and "check_refund_eligibility" not in self._called):
+            return {"functionCallingConfig": {"mode": "ANY",
+                                              "allowedFunctionNames": ["check_refund_eligibility"]}}
+        return None
 
     def start(self):
         # Three sections, cut to 400 characters each. The section a citation points at is what
@@ -56,8 +75,10 @@ class LLMInterpreter:
             self.contents.append({"role": "model", "parts": call_parts})
             self.contents.append({"role": "user", "parts": response_parts})
 
-        out = gemini.generate(SYSTEM_PROMPT, self.contents, tools.DECLARATIONS)
+        out = gemini.generate(SYSTEM_PROMPT, self.contents, tools.DECLARATIONS,
+                              tool_config=self._tool_config(results))
         if out["function_calls"]:
+            self._called.update(c["name"] for c in out["function_calls"])
             return ("tools", out["function_calls"])
         return ("text", out["text"] or "")
 

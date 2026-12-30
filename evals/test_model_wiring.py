@@ -152,12 +152,44 @@ returned = [p for p in bodies[1]["contents"][-1]["parts"] if "functionResponse" 
 check("the call id comes back on the model part", echoed and echoed[0]["functionCall"].get("id") == "call-77", echoed)
 check("the call id comes back on the function response", returned and returned[0]["functionResponse"].get("id") == "call-77", returned)
 
-# ---------- 6. the citation filter still holds ----------
+# ---------- 6. the code decides when a tool must run ----------
+out, bodies = run([
+    {"when": "first", "parts": [{"functionCall": {"name": "lookup_order", "args": {"order_id": "ORD-1007"}}}]},
+    {"when": "after_result", "parts": [{"functionCall": {"name": "check_refund_eligibility",
+                                                         "args": {"order_id": "ORD-1007", "reason": "changed my mind"}}}]},
+])
+check("a refund turn forces the lookup first",
+      bodies[0].get("toolConfig", {}).get("functionCallingConfig", {}).get("allowedFunctionNames") == ["lookup_order"],
+      bodies[0].get("toolConfig"))
+check("then forces the eligibility check",
+      bodies[1].get("toolConfig", {}).get("functionCallingConfig", {}).get("allowedFunctionNames") == ["check_refund_eligibility"],
+      bodies[1].get("toolConfig"))
+check("and lets it write prose after that", "toolConfig" not in bodies[2], bodies[2].get("toolConfig"))
+
+SENT.clear(); SCRIPT.clear(); gemini._last_error = None
+session = agent.Session()
+agent.run_turn(session, "What is the refund window for an order in the US?")
+check("a policy question is not forced", all("toolConfig" not in b["body"] for b in SENT), SENT[0]["body"].get("toolConfig"))
+
+# ---------- 7. the numbers and citations are the engine's, not the model's ----------
+out, bodies = run([
+    {"when": "first", "parts": [{"functionCall": {"name": "lookup_order", "args": {"order_id": "ORD-1007"}}}]},
+    {"when": "after_result", "parts": [{"functionCall": {"name": "check_refund_eligibility",
+                                                         "args": {"order_id": "ORD-1007", "reason": "changed my mind"}}}]},
+    {"when": "after_result", "parts": [{"text": "A restocking fee of \u20b92,700 applies [REFUND-POLICY \u00a72]."}]},
+])
+check("a wrong figure is corrected with the engine's", "1,800" in out["reply"], out["reply"])
+check("the correction says so plainly", "not the figure that applies" in out["reply"], out["reply"])
+check("the addendum citation is forced in",
+      any(c["label"] == "ADDENDUM-2026-03-01 \u00a72" for c in out["citations"]), out["citations"])
+check("the override is recorded", any("numbers pinned" in o for o in out["overrides"]), out["overrides"])
+
+# ---------- 8. the citation filter still holds ----------
 out, bodies = run([
     {"when": "first", "parts": [{"text": "Inside the window [REFUND-POLICY \u00a73] and [MADE-UP-DOC \u00a79], refund 1800."}]},
 ])
 check("the answer keeps a real citation", any(c["label"] == "REFUND-POLICY \u00a73" for c in out["citations"]), out["citations"])
 check("an invented citation is dropped", "MADE-UP-DOC" not in out["reply"], out["reply"][-60:])
 
-print("\n%d checks, %d failed" % (17, len(failures)))
+print("\n%d checks, %d failed" % (24, len(failures)))
 sys.exit(1 if failures else 0)

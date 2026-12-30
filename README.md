@@ -142,6 +142,27 @@ Where the rules actually live:
 | "I don't know" gate | `retrieval.py` | `MIN_COVERAGE`, `ANCHORS`, `sufficient()` |
 | Injection refusal | `safety.py` | `PATTERNS`, `scan()`, `wrap_untrusted()` |
 
+**The model words it, the code holds the facts.** A model that declines to look an order up, or
+words the answer without the fee, would fail Part B and Part A at once, so three things do not
+depend on its judgement:
+
+1. **The tools run whether or not it feels like it.** On a message that names an order and asks for
+   a refund, the first round is sent with `toolConfig.functionCallingConfig.mode = ANY` and
+   `allowedFunctionNames = ["lookup_order"]`, and the round after that is forced to
+   `check_refund_eligibility`. Prose only becomes possible once the rules engine has answered. A
+   policy question is not forced, because there is no order to act on.
+2. **The numbers are the engine's.** If the answer does not carry the refund amount, or carries a
+   rupee figure near enough to be a wrong one, the engine's figure is added with the citation that
+   supports it, and the answer says plainly which is which. The model cannot talk its way to a
+   different refund.
+3. **The citations are the rules that fired.** Every document and section `policy.py` used goes into
+   the answer's citations whether the model quoted it or not, so the addendum cannot go missing
+   from a fee answer.
+
+When any of those three overrides the model, the reply carries a small `checked by code` chip and
+the response records it in `overrides`, so the difference between what the model said and what the
+engine decided is visible rather than hidden.
+
 The approval flow, end to end:
 
 1. `check_refund_eligibility` finds the refund is allowed and stores a **pending approval** on the
@@ -276,7 +297,8 @@ refunds, `POST /api/demo/reseed` wipes the demo data and loads the seed again, a
 `x-goog-api-key` header, no SDK. It sends the system prompt, the conversation, the evidence
 sections, and the three function declarations.
 
-- The model chooses which tool to call and how to word the answer.
+- The model words the answer, and on a message with no order in it, chooses freely whether to call
+  a tool. On a refund turn the code decides which tools run and in what order (see Part B).
 - It cannot choose an amount, an eligibility result, whether to execute, or how many rounds to run.
 - If the model returns a citation that is not in the evidence, the citation is removed before the
   answer is shown.
@@ -323,8 +345,9 @@ tool round; it is not optional, so it is not counted as waste.
 
 **Timeouts, because a slow model is not a dead one.** `generateContent` sends no bytes until it is
 finished, so a model that thinks for 30 seconds looks exactly like a network that dropped. The
-connect timeout is 10 seconds and the read timeout is 60, so the error type says which one it was.
-Raise it with `GEMINI_TIMEOUT_SECONDS`.
+connect timeout is 10 seconds and the read timeout is 45, and a read timeout gets one fresh attempt
+before the turn falls back, because a cold model's first token is the usual cause. Both are set
+with `GEMINI_TIMEOUT_SECONDS`.
 
 **One failure does not decide the day.** After a failed call the app serves the rule fallback for a
 cooldown (60s, then 120, 240, up to 15 minutes) and then tries the model again, so a single

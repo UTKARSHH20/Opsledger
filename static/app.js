@@ -51,6 +51,11 @@ function addMessage(role, text, extra = {}) {
   (extra.injection_blocked || []).forEach((f) =>
     row.appendChild(el("span", "chip bad", "refused: " + f.pattern.replace(/_/g, " ")))
   );
+  if (extra.overrides && extra.overrides.length) {
+    const chip = el("span", "chip ok", "checked by code");
+    chip.title = extra.overrides.join("; ");
+    row.appendChild(chip);
+  }
   if (row.childNodes.length) wrap.appendChild(row);
 
   if (extra.tool_calls && extra.tool_calls.length) {

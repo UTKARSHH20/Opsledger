@@ -30,7 +30,8 @@ DEFAULT_MODEL = "gemini-flash-lite-latest"
 FALLBACK_MODELS = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
 CONNECT_TIMEOUT = 10.0                                  # a connect that hangs is a network problem
-READ_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT_SECONDS", "60"))   # a slow model is not a dead one
+READ_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT_SECONDS", "45"))   # a slow model is not a dead one
+RETRY_ON_TIMEOUT = 1        # one fresh attempt, then the rule fallback
 COOLDOWN_SECONDS = int(os.environ.get("GEMINI_COOLDOWN_SECONDS", "60"))
 MAX_COOLDOWN_SECONDS = 900        # after repeated failures, stop paying the timeout every minute
 QUOTA_COOLDOWN_SECONDS = int(os.environ.get("GEMINI_QUOTA_COOLDOWN_SECONDS", "600"))
@@ -40,6 +41,16 @@ _last_error = None
 _last_error_at = 0.0
 _failures = 0
 _quota_until = 0.0
+_tool_config_ok = True
+
+
+def _tool_config_rejected(text):
+    lowered = (text or "").lower()
+    return "toolconfig" in lowered or "functioncallingconfig" in lowered or "allowedfunctionnames" in lowered
+
+
+def tool_config_supported():
+    return _tool_config_ok
 
 
 def _cooldown():
@@ -101,6 +112,7 @@ def status():
         "cooldown_remaining": max(0, int(_cooldown() - (time.time() - _last_error_at)))
         if (_last_error and enabled()) else 0,
         "failures_since_success": _failures,
+        "tool_config_supported": _tool_config_ok,
         "quota_cooldown_remaining": max(0, int(_quota_until - time.time())),
         "connect_timeout": CONNECT_TIMEOUT,
         "read_timeout": READ_TIMEOUT,
@@ -112,12 +124,17 @@ def _candidates():
     return [first] + [m for m in FALLBACK_MODELS if m != first]
 
 
-def _body(system_prompt, contents, declarations):
+def _body(system_prompt, contents, declarations, tool_config=None):
     body = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
         "tools": [{"functionDeclarations": declarations}],
     }
+    if tool_config:
+        # {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup_order"]}}
+        # ANY means the model must call a function before it may answer in prose. The code decides
+        # when that is required; the model does not get a vote on whether to look the order up.
+        body["toolConfig"] = tool_config
     body["generationConfig"] = {}
     # Temperature is ignored by the newer models and only sent when explicitly asked for, so a
     # model that rejects it cannot break the call.
@@ -141,24 +158,36 @@ def _post(model, body, read_timeout):
     )
 
 
-def generate(system_prompt, contents, declarations):
+def generate(system_prompt, contents, declarations, tool_config=None):
     """Return {"text": str, "function_calls": [{"name","args"}]}. Raises GeminiError."""
-    global _working_model, _last_error, _last_error_at, _failures, _quota_until
+    global _working_model, _last_error, _last_error_at, _failures, _quota_until, _tool_config_ok
     if not enabled():
         raise GeminiError("GEMINI_API_KEY is not set")
 
-    body = _body(system_prompt, contents, declarations)
+    body = _body(system_prompt, contents, declarations, tool_config)
     error = None
     quota_refused = False
     for model in _candidates():
         started = time.time()
-        try:
-            resp = _post(model, body, READ_TIMEOUT)
-        except httpx.HTTPError as exc:
-            error = "%s: %s after %dms" % (type(exc).__name__, exc, (time.time() - started) * 1000)
-            _last_error, _last_error_at = error, time.time()
-            _failures += 1
-            raise GeminiError(error)
+        resp = None
+        for attempt in range(RETRY_ON_TIMEOUT + 1):
+            try:
+                resp = _post(model, body, READ_TIMEOUT)
+                break
+            except httpx.TimeoutException as exc:
+                # A read timeout on a cold model is usually a slow first token, not a dead API.
+                # One fresh attempt is cheap next to dropping the whole turn to the fallback.
+                if attempt < RETRY_ON_TIMEOUT:
+                    continue
+                error = "%s: %s after %dms" % (type(exc).__name__, exc, (time.time() - started) * 1000)
+                _last_error, _last_error_at = error, time.time()
+                _failures += 1
+                raise GeminiError(error)
+            except httpx.HTTPError as exc:
+                error = "%s: %s after %dms" % (type(exc).__name__, exc, (time.time() - started) * 1000)
+                _last_error, _last_error_at = error, time.time()
+                _failures += 1
+                raise GeminiError(error)
 
         if resp.status_code == 200:
             _working_model = model
@@ -175,6 +204,11 @@ def generate(system_prompt, contents, declarations):
         error = "%s -> HTTP %s %s" % (model, resp.status_code, resp.text[:200])
         if resp.status_code == 404 or "not found" in resp.text.lower():
             continue          # model name is wrong or retired: try the next one
+        if resp.status_code == 400 and tool_config and _tool_config_rejected(resp.text):
+            # The model does not accept toolConfig. Drop it and ask again rather than lose the turn.
+            _tool_config_ok = False
+            body.pop("toolConfig", None)
+            continue
         _last_error, _last_error_at = error, time.time()
         _failures += 1
         raise GeminiError(error)
