@@ -196,6 +196,7 @@ def main():
     parser.add_argument("--base-url", default="", help="run against a deployed instance, e.g. https://opsledger.onrender.com")
     parser.add_argument("--reset", action="store_true", help="reseed the target's demo data first (needed to re-run C)")
     parser.add_argument("--only", default="", help="comma separated groups to run, e.g. A,B,E")
+    parser.add_argument("--show-replies", action="store_true", help="print what the agent actually said")
     args = parser.parse_args()
 
     client, db_module = build_client(args.base_url)
@@ -229,7 +230,8 @@ def main():
         except Exception as exc:            # noqa: BLE001 - a broken case is a failed case
             failures = ["exception: %s: %s" % (type(exc).__name__, exc)]
         results.append({"id": case["id"], "group": case["group"], "about": case["about"],
-                        "passed": not failures, "failures": failures})
+                        "passed": not failures, "failures": failures,
+                        "replies": [t.get("reply", "") for t in run["turns"]] if args.show_replies else []})
 
     print("\nOpsLedger evals | target: %s | model mode: %s (%s)\n"
           % (args.base_url or "local TestClient", mode, model))
@@ -241,6 +243,8 @@ def main():
             print("   %-3s %s  %s" % (row["id"], "PASS" if row["passed"] else "FAIL", row["about"]))
             for failure in row["failures"]:
                 print("        - %s" % failure)
+            for reply in row.get("replies", []):
+                print("        > %s" % reply.replace("\n", " ")[:300])
         print("")
 
     total = sum(1 for r in results if r["passed"])

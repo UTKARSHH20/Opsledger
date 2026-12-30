@@ -1,13 +1,12 @@
-"""The rule based interpreter.
+"""Wording, without a model.
 
-It does two jobs:
-  * it is the fallback when GEMINI_API_KEY is missing or the model call fails, so the app is
-    never dead on arrival
-  * it turns tool results into sentences with citations, which is also what the agent uses to
-    finish a turn the model dropped halfway
+Two jobs:
+  * the fallback when GEMINI_API_KEY is missing or the model call fails, so the app is never dead
+    on arrival
+  * the sentences the agent uses to finish a turn the model dropped halfway
 
-It reads the same tool results as the model and never invents a number: every amount in the
-text below comes out of policy.py.
+It reads the same tool results as the model and invents nothing: every amount in the text below
+comes out of policy.py. The plan that decides which tools run lives in agent.py, not here.
 """
 import re
 
@@ -116,42 +115,3 @@ def describe(session, results, text, retrieved):
     if retrieved and retrieved.get("chunks"):
         return policy_answer(text, retrieved)
     return "I don't have a document that covers that."
-
-
-class RulesInterpreter:
-    """A tiny state machine: look the order up, run the rules, then explain."""
-
-    def __init__(self, session, text, retrieved):
-        self.session = session
-        self.text = text
-        self.retrieved = retrieved
-        found = ORDER_ID_RE.findall(text.upper())
-        self.order_id = found[0] if found else None
-        # Multi-turn memory: the interpreter remembers that it just asked for an order id, and
-        # that the conversation is about a refund, so "ORD-1004" on its own still runs the rules.
-        carried = getattr(session, "awaiting_order_for", None) == "refund"
-        recent_refund = getattr(session, "last_intent", None) == "refund"
-        self.wants_refund = bool(REFUND_WORDS.search(text)) or (carried and bool(self.order_id)) \
-            or (recent_refund and bool(self.order_id))
-        self.wants_status = bool(STATUS_WORDS.search(text))
-        self.policy_question = bool(POLICY_Q.search(text))
-
-    def start(self):
-        return None
-
-    def next(self, results):
-        if results is None:
-            if self.order_id:
-                self.session.awaiting_order_for = None
-                return ("tools", [{"name": "lookup_order", "args": {"order_id": self.order_id}}])
-            if self.wants_refund and not self.policy_question:
-                self.session.awaiting_order_for = "refund"
-                return ("text", "Which order is this about? Give me the order ID, it looks like ORD-1002.")
-            return ("text", policy_answer(self.text, self.retrieved))
-
-        last_call, last_result = results[-1]
-        if (last_call["name"] == "lookup_order" and last_result.get("ok")
-                and (self.wants_refund or self.wants_status) and not self.wants_status):
-            return ("tools", [{"name": "check_refund_eligibility",
-                               "args": {"order_id": self.order_id, "reason": self.text}}])
-        return ("text", describe(self.session, results, self.text, self.retrieved))

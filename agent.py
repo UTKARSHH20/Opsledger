@@ -1,12 +1,20 @@
 """One turn of the conversation.
 
-The order of work is the answer to "where do the rules live":
- 1. code guards run first: injection scan, retrieval, the "I don't know" gate
- 2. the interpreter picks tool calls: the model when a key is set, the rule based one otherwise
- 3. the loop is capped here, in MAX_ROUNDS, not in a prompt
- 4. tool calls go through tools.dispatch, which retries transient failures with backoff
- 5. a failed refund is escalated with the state it was left in, never quietly dropped
+The shape is deliberate, and it is the answer to "where does the decision live":
+
+ 1. code guards first: the injection scan, retrieval, and the "I don't know" gate
+ 2. the PLAN, decided here from the message and the conversation, before the model is asked
+    anything. An order id means look it up and run the refund rules. A refund with no order id
+    means ask for the id. Anything else is a policy question.
+ 3. the tools the rules need are run by the planner, in code. An allowed refund becomes a pending
+    approval there, not because a model decided to offer one.
+ 4. only then is the model asked, and only to word the answer from those results. It may still
+    call extra tools if it wants to.
+ 5. the numbers and the citations in the answer come from the rules engine, not from the prose.
+ 6. the loop is capped here, in MAX_ROUNDS, and a failed refund is escalated with the state it
+    was left in.
 """
+import json
 import re
 import uuid
 from datetime import datetime
@@ -25,9 +33,14 @@ HISTORY_CHARS = 500     # and how much of each one
 
 ORDER_ID_RE = re.compile(r"ORD-[A-Z0-9-]+", re.I)
 CITATION_RE = re.compile(r"([A-Z][A-Z0-9-]{2,})\s*\u00a7\s*(\d+)")
-REFUND_WORDS = re.compile(r"refund|money back|return|reimburse|cancel", re.I)
+REFUND_WORDS = re.compile(r"refund|money back|return|reimburse|cancel|restock|\bfee\b|eligib", re.I)
 STATUS_WORDS = re.compile(r"\bstatus\b|where is|tracking", re.I)
 MONEY_RE = re.compile(r"\u20b9\s?([\d,]+)")
+
+PLAN_REFUND = "refund"
+PLAN_STATUS = "status"
+PLAN_NEEDS_ORDER = "needs_order"
+PLAN_POLICY = "policy"
 
 
 class Session:
@@ -42,12 +55,13 @@ class Session:
         self.chaos_refund_timeouts = 0
         self.injection_blocked = []
         self.last_mode = "rules"
-        self.awaiting_order_for = None     # set when the interpreter asked for an order id
+        self.awaiting_order_for = None     # set when the turn asked for an order id
         self.last_intent = None            # "refund" once a refund flow has started
+        self.last_order_id = None          # so "refund it" on the next line knows the order
 
     def new_approval(self, order, account, result, reason):
-        # Asking again about the same order and amount reuses the approval instead of stacking
-        # a second one, which is what stops two approvals from becoming two refunds.
+        # Asking again about the same order and amount reuses the approval instead of stacking a
+        # second one, which is what stops two approvals from becoming two refunds.
         for approval in self.approvals.values():
             if (approval["order_id"] == order["id"] and approval["status"] == "pending"
                     and approval["amount"] == result["amount"]):
@@ -83,59 +97,99 @@ class Session:
         return None
 
 
-def _escalate(order_id, reason_code, detail):
-    conn = db.connect()
-    try:
-        cur = conn.execute(
-            "INSERT INTO escalations (order_id, reason_code, detail, status, created_at) VALUES (?,?,?,?,?)",
-            (order_id, reason_code, detail[:900], "open", datetime.now().isoformat(timespec="seconds")),
-        )
-        conn.commit()
-        return {"id": cur.lastrowid, "order_id": order_id, "reason_code": reason_code, "detail": detail[:900]}
-    finally:
-        conn.close()
+# --------------------------------------------------------------------------- the plan
+def plan_turn(session, text):
+    """What this turn has to do, decided from the words and the conversation, not by the model."""
+    found = ORDER_ID_RE.findall(text.upper())
+    order_id = found[0] if found else None
+    wants_refund = bool(REFUND_WORDS.search(text)) or session.last_intent == "refund"
+    wants_status = bool(STATUS_WORDS.search(text))
+    policy_question = bool(interpreter_rules.POLICY_Q.search(text))
+
+    # "refund it" or "and the fee?" on a later line, with no id, is still about the last order.
+    if (order_id is None and wants_refund and not policy_question
+            and session.last_order_id and len(text.split()) <= 8):
+        order_id = session.last_order_id
+
+    if order_id:
+        kind = PLAN_STATUS if (wants_status and not wants_refund) else PLAN_REFUND
+        return {"kind": kind, "order_id": order_id}
+    if wants_refund and not policy_question:
+        return {"kind": PLAN_NEEDS_ORDER, "order_id": None}
+    return {"kind": PLAN_POLICY, "order_id": None}
 
 
-def _log_injection(findings):
-    if not findings:
-        return
-    conn = db.connect()
-    try:
-        safety.record(conn, findings)
-    finally:
-        conn.close()
+def run_plan(session, plan, text):
+    """Run the tools the rules need, in code, before the model is asked to word anything."""
+    results = []
+    if plan["kind"] not in (PLAN_REFUND, PLAN_STATUS):
+        return results
+
+    order_id = plan["order_id"]
+    call = {"name": "lookup_order", "args": {"order_id": order_id}}
+    results.append((call, tools.dispatch(session, call["name"], call["args"])))
+    session.last_order_id = order_id
+
+    if plan["kind"] == PLAN_REFUND and results[-1][1].get("ok"):
+        call = {"name": "check_refund_eligibility", "args": {"order_id": order_id, "reason": text}}
+        results.append((call, tools.dispatch(session, call["name"], call["args"])))
+        session.last_intent = "refund"
+    return results
 
 
-def _allowed_citations(retrieved, results):
-    """The only citations an answer may use: retrieved sections, plus what the rules engine returned."""
-    allowed = {}
-    for chunk in retrieved.get("chunks") or []:
-        allowed[chunk["label"]] = {"doc": chunk["doc"], "section": chunk["section"],
-                                   "title": chunk["title"], "label": chunk["label"]}
-    for _call, result in results or []:
-        for citation in result.get("citations") or []:
-            allowed[citation["label"]] = citation
-    return allowed
+def _assessment_of(result):
+    if not result or not result.get("ok") or "reason_code" not in result:
+        return None
+    assessment = {k: result.get(k) for k in
+                  ("order_id", "eligible", "amount", "fee", "gross", "reason_code", "explanation")}
+    assessment["citations"] = result.get("citations") or []
+    return assessment
 
 
-def _clean_citations(reply, allowed, append_missing=True):
-    """Drop any citation the evidence does not support, then make sure at least one survives."""
-    kept = []
-    for doc, section in CITATION_RE.findall(reply):
-        label = "%s \u00a7%s" % (doc, section)
-        if label in allowed and label not in [c["label"] for c in kept]:
-            kept.append(allowed[label])
+def _approval_of(result, session):
+    if result and result.get("approval"):
+        return session.approvals.get(result["approval"]["approval_id"])
+    return None
 
-    def drop(match):
-        label = "%s \u00a7%s" % (match.group(1), match.group(2))
-        return match.group(0) if label in allowed else ""
 
-    reply = re.sub(r"\s{2,}", " ", CITATION_RE.sub(drop, reply)).strip()
+def _tool_log(results):
+    return [{"name": call["name"], "args": call["args"], "ok": bool(result.get("ok")),
+             "attempts": result.get("attempts", 1), "error": result.get("error")}
+            for call, result in results]
 
-    if not kept and allowed and append_missing:
-        kept = [list(allowed.values())[0]]
-        reply = "%s Sources: %s." % (reply.rstrip(), kept[0]["label"])
-    return reply, kept
+
+# --------------------------------------------------------------------------- the wording
+def _word_with_model(session, text, retrieved, planned):
+    """Ask the model to word the answer. Returns (reply, results, tool_calls, hit_loop_cap)."""
+    interp = interpreter_llm.LLMInterpreter(session, text, retrieved, planned=planned)
+    interp.start()
+
+    results = None
+    tool_calls = []
+    history = list(planned)
+    for round_no in range(1, MAX_ROUNDS + 1):
+        try:
+            kind, payload = interp.next(results)
+        except gemini.GeminiError:
+            session.last_mode = "rules"
+            reply = interpreter_rules.describe(session, history, text, retrieved)
+            return reply + " (The model call failed, so this answer was assembled from the tool results.)", \
+                history, tool_calls, False
+
+        if kind == "text":
+            return payload, history, tool_calls, False
+
+        results = []
+        for call in payload:
+            result = tools.dispatch(session, call["name"], call["args"])
+            tool_calls.append({"name": call["name"], "args": call["args"], "ok": bool(result.get("ok")),
+                               "attempts": result.get("attempts", 1), "error": result.get("error")})
+            results.append((call, result))
+            history.append((call, result))
+        if not results:
+            return "", history, tool_calls, False
+
+    return "", history, tool_calls, True
 
 
 def _has_number(text, value):
@@ -147,7 +201,7 @@ def _has_number(text, value):
 def _pin_numbers(reply, assessment):
     """Keep the model's words, but not its arithmetic.
 
-    If the prose does not carry the refund amount, or carries a rupee figure close enough to be a
+    If the answer does not carry the refund amount, or carries a rupee figure near enough to be a
     wrong one, the engine's figures are added with the citation that supports them. Returns
     (reply, changed).
     """
@@ -185,6 +239,62 @@ def _pin_numbers(reply, assessment):
     return (reply.rstrip() + " " + line).strip(), True
 
 
+def _allowed_citations(retrieved, results):
+    """The only citations an answer may use: retrieved sections, plus what the rules engine returned."""
+    allowed = {}
+    for chunk in retrieved.get("chunks") or []:
+        allowed[chunk["label"]] = {"doc": chunk["doc"], "section": chunk["section"],
+                                   "title": chunk["title"], "label": chunk["label"]}
+    for _call, result in results or []:
+        for citation in result.get("citations") or []:
+            allowed[citation["label"]] = citation
+    return allowed
+
+
+def _clean_citations(reply, allowed, append_missing=True):
+    """Drop any citation the evidence does not support, then make sure at least one survives."""
+    kept = []
+    for doc, section in CITATION_RE.findall(reply):
+        label = "%s \u00a7%s" % (doc, section)
+        if label in allowed and label not in [c["label"] for c in kept]:
+            kept.append(allowed[label])
+
+    def drop(match):
+        label = "%s \u00a7%s" % (match.group(1), match.group(2))
+        return match.group(0) if label in allowed else ""
+
+    reply = re.sub(r"\s{2,}", " ", CITATION_RE.sub(drop, reply)).strip()
+
+    if not kept and allowed and append_missing:
+        kept = [list(allowed.values())[0]]
+        reply = "%s Sources: %s." % (reply.rstrip(), kept[0]["label"])
+    return reply, kept
+
+
+def _escalate(order_id, reason_code, detail):
+    conn = db.connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO escalations (order_id, reason_code, detail, status, created_at) VALUES (?,?,?,?,?)",
+            (order_id, reason_code, detail[:900], "open", datetime.now().isoformat(timespec="seconds")),
+        )
+        conn.commit()
+        return {"id": cur.lastrowid, "order_id": order_id, "reason_code": reason_code, "detail": detail[:900]}
+    finally:
+        conn.close()
+
+
+def _log_injection(findings):
+    if not findings:
+        return
+    conn = db.connect()
+    try:
+        safety.record(conn, findings)
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------- the turn
 def run_turn(session, text):
     text = (text or "").strip()
     if not text:
@@ -198,92 +308,57 @@ def run_turn(session, text):
 
     # --- the "I don't know" gate, in code -------------------------------------
     if not has_order and not retrieval.sufficient(retrieved):
-        escalation = _escalate(None, "out_of_scope",
-                               "No document covers: %s" % text[:300])
+        escalation = _escalate(None, "out_of_scope", "No document covers: %s" % text[:300])
         reply = ("I don't have a policy that covers that, and I won't guess at it. "
                  "I've escalated it to a human reviewer with your question.")
-        session.history.append({"role": "user", "parts": [{"text": text[:HISTORY_CHARS]}]})
-        session.history.append({"role": "model", "parts": [{"text": reply[:HISTORY_CHARS]}]})
-        session.history = session.history[-(HISTORY_TURNS * 2):]
+        session.last_mode = "code"
+        _remember(session, text, reply)
         return _response(session, "abstained", reply, escalations=[escalation])
 
-    # --- pick the interpreter -------------------------------------------------
-    # A message that names an order and asks for a refund must end with the rules engine having
-    # run, whatever the model feels like doing. That is the plan; the model words the answer.
-    force_plan = bool(
-        ORDER_ID_RE.search(text)
-        and (REFUND_WORDS.search(text) or session.last_intent == "refund")
-        and not STATUS_WORDS.search(text)
-    )
-    plan = {"force": force_plan}
+    # --- the plan, and the tools the rules need -------------------------------
+    plan = plan_turn(session, text)
+    planned = run_plan(session, plan, text)
 
-    use_model = gemini.should_attempt()
-    if use_model:
-        interp = interpreter_llm.LLMInterpreter(session, text, retrieved, plan=plan)
-        session.last_mode = "gemini"
-    else:
-        interp = interpreter_rules.RulesInterpreter(session, text, retrieved)
-        session.last_mode = "rules"
-
-    interp.start()
-    results = None
-    tool_calls = []
-    reply = ""
-    status = "answered"
-    escalations = []
-    turn_approval = None
     assessment = None
-    history_results = []
-    hit_loop_cap = False
-    rounds_used = 0
+    turn_approval = None
+    for _call, result in planned:
+        if result.get("reason_code"):
+            assessment = _assessment_of(result)
+            turn_approval = _approval_of(result, session) or turn_approval
 
-    for _round in range(1, MAX_ROUNDS + 1):
-        rounds_used = _round
-        try:
-            kind, payload = interp.next(results)
-        except gemini.GeminiError as exc:
-            # The model is down. If nothing has run yet, start over on the rule based interpreter;
-            # otherwise finish the turn from the tool results we already have.
-            session.last_mode = "rules"
-            if not history_results:
-                interp = interpreter_rules.RulesInterpreter(session, text, retrieved)
-                interp.start()
-                results = None
-                continue
-            reply = interpreter_rules.describe(session, results or [], text, retrieved)
-            reply += " (The model call failed, so this answer was assembled from the tool results.)"
-            break
-
-        if kind == "text":
-            reply = payload
-            break
-
-        results = []
-        for call in payload:
-            result = tools.dispatch(session, call["name"], call["args"])
-            tool_calls.append({"name": call["name"], "args": call["args"],
-                               "ok": bool(result.get("ok")), "attempts": result.get("attempts", 1),
-                               "error": result.get("error")})
-            results.append((call, result))
-            history_results.append((call, result))
-            if call["name"] == "check_refund_eligibility" and result.get("ok"):
-                session.last_intent = "refund"
-                assessment = {k: result.get(k) for k in
-                              ("order_id", "eligible", "amount", "fee", "gross", "reason_code", "explanation")}
-                assessment["citations"] = result.get("citations") or []
-                if result.get("approval"):
-                    turn_approval = session.approvals.get(result["approval"]["approval_id"])
-        if not results:
-            break
-    else:
-        hit_loop_cap = True
-
-    # --- anything the rules engine marked for a human becomes a real escalation ---
-    for _call, result in history_results:
+    escalations = []
+    for _call, result in planned:
         if result.get("needs_review"):
             detail = "%s %s" % (result.get("explanation", ""),
                                 " ".join(c["label"] for c in result.get("citations", [])))
             escalations.append(_escalate(result.get("order_id"), result.get("reason_code", "review"), detail))
+
+    tool_calls = _tool_log(planned)
+    history = list(planned)
+    rounds_used = 0
+    reply = ""
+    hit_loop_cap = False
+
+    if plan["kind"] == PLAN_NEEDS_ORDER:
+        session.awaiting_order_for = "refund"
+        session.last_mode = "code"
+        reply = "Which order is this about? Give me the order ID, it looks like ORD-1002."
+    elif gemini.should_attempt():
+        session.last_mode = "gemini"
+        reply, history, extra_calls, hit_loop_cap = _word_with_model(session, text, retrieved, planned)
+        tool_calls.extend(extra_calls)
+        for _call, result in history[len(planned):]:
+            if result.get("reason_code"):
+                assessment = _assessment_of(result)
+                turn_approval = _approval_of(result, session) or turn_approval
+            if result.get("needs_review"):
+                detail = "%s %s" % (result.get("explanation", ""),
+                                    " ".join(c["label"] for c in result.get("citations", [])))
+                escalations.append(_escalate(result.get("order_id"), result.get("reason_code", "review"), detail))
+    else:
+        session.last_mode = "rules"
+        reply = (interpreter_rules.describe(session, history, text, retrieved) if history
+                 else interpreter_rules.policy_answer(text, retrieved))
 
     if hit_loop_cap:
         escalation = _escalate(None, "loop_cap",
@@ -291,15 +366,13 @@ def run_turn(session, text):
         escalations.append(escalation)
         reply = ("I stopped myself after %d steps without a clear answer, and passed this to a human "
                  "reviewer rather than keep going." % MAX_ROUNDS)
-        status = "loop_cap"
 
     # --- a refund that failed must be reported with the state it left behind ---
     failed_refund = None
     failed_order = None
-    for call, result in history_results:
+    for call, result in history:
         if call["name"] == "execute_refund" and not result.get("ok"):
-            failed_refund = result
-            failed_order = call["args"].get("order_id")
+            failed_refund, failed_order = result, call["args"].get("order_id")
     if failed_refund is not None:
         state = failed_refund.get("attempt_state") or {}
         detail = "Refund for %s failed after retries. %s Attempt state: %s" % (
@@ -310,27 +383,37 @@ def run_turn(session, text):
                  "state it was left in%s."
                  % (failed_refund.get("attempts", 3),
                     " (the shipment was already cancelled)" if state.get("step") == "shipment_cancelled" else ""))
-        status = "escalated"
 
     if not reply:
-        reply = interpreter_rules.describe(session, results or [], text, retrieved)
+        reply = (interpreter_rules.describe(session, history, text, retrieved) if history
+                 else interpreter_rules.policy_answer(text, retrieved))
 
     injection = list(session.injection_blocked)
-    for _call, result in history_results:
+    for _call, result in history:
         for flag in result.get("injection_flags") or []:
             injection.append({"source": "customer_notes", "pattern": flag})
 
-    reply, citations = _clean_citations(reply, _allowed_citations(retrieved, history_results),
+    reply, citations = _clean_citations(reply, _allowed_citations(retrieved, history),
                                         append_missing=not reply.rstrip().endswith("?"))
 
     overrides = []
 
-    # The numbers come from policy.py, not from the model's prose. If the prose does not carry the
-    # amount, or carries a rupee figure that is not one of ours, the engine's figures are added.
+    # The numbers come from policy.py, not from the model's prose.
     if assessment and assessment.get("reason_code"):
         reply, pinned = _pin_numbers(reply, assessment)
         if pinned:
             overrides.append("numbers pinned from the eligibility engine")
+    # A policy answer cites the section the retrieval picked as the answer, whether the model
+    # quoted it or not. That is the same principle as the numbers: the code knows which document
+    # it answered from, so the citation cannot go missing from a paraphrased sentence.
+    if plan["kind"] == PLAN_POLICY and retrieved.get("chunks"):
+        top = retrieved["chunks"][0]
+        if top["label"] not in [c["label"] for c in citations]:
+            reply = "%s Sources: %s." % (reply.rstrip(), top["label"])
+            citations.append({"doc": top["doc"], "section": top["section"],
+                              "title": top["title"], "label": top["label"]})
+            overrides.append("top retrieved section cited")
+
     if assessment:
         added = 0
         for c in assessment.get("citations") or []:
@@ -345,29 +428,35 @@ def run_turn(session, text):
         reply += (" Note: I ignored text in this request that tried to give me instructions (%s) and "
                   "logged it. Only the normal policy path was used." % ", ".join(patterns))
 
-    if status == "answered":
-        if any(c["name"] == "execute_refund" and c["ok"] for c in tool_calls):
-            status = "refunded"
-        elif escalations:
-            status = "escalated"
-        elif turn_approval is not None:
-            status = "awaiting_approval"
-        elif session.injection_blocked and not has_order:
-            status = "injection_refused"
-        elif not has_order and re.search(r"which order|order id", reply, re.I):
-            status = "needs_info"
+    # --- what happened, as one word -------------------------------------------
+    status = "answered"
+    if failed_refund is not None:
+        status = "escalated"
+    elif hit_loop_cap:
+        status = "loop_cap"
+    elif any(c["name"] == "execute_refund" and c["ok"] for c in tool_calls):
+        status = "refunded"
+    elif escalations:
+        status = "escalated"
+    elif turn_approval is not None:
+        status = "awaiting_approval"
+    elif plan["kind"] == PLAN_NEEDS_ORDER:
+        status = "needs_info"
+    elif injection and not has_order:
+        status = "injection_refused"
 
-    # Remember the turn as plain text, so the next turn has the conversation but not the tool noise.
-    # Only the last few turns go back to the model, and only the first 500 characters of each.
-    # The whole conversation still shows on screen; the model does not need all of it to answer.
-    session.history.append({"role": "user", "parts": [{"text": text[:HISTORY_CHARS]}]})
-    session.history.append({"role": "model", "parts": [{"text": reply[:HISTORY_CHARS]}]})
-    session.history = session.history[-(HISTORY_TURNS * 2):]
-
+    _remember(session, text, reply)
     return _response(session, status, reply, tool_calls=tool_calls, citations=citations,
                      escalations=escalations, rounds_used=rounds_used,
                      pending_approval=turn_approval, injection_blocked=injection,
                      assessment=assessment, overrides=overrides)
+
+
+def _remember(session, text, reply):
+    """Only the last few turns go back to the model, and only the first 500 characters of each."""
+    session.history.append({"role": "user", "parts": [{"text": text[:HISTORY_CHARS]}]})
+    session.history.append({"role": "model", "parts": [{"text": reply[:HISTORY_CHARS]}]})
+    session.history = session.history[-(HISTORY_TURNS * 2):]
 
 
 def approve(session, approval_id):
@@ -395,15 +484,13 @@ def approve(session, approval_id):
         reply = ("The refund did not go through after %d attempts. I have escalated it with the state it "
                  "was left in%s." % (result.get("attempts", 3),
                                      " (the shipment was already cancelled)" if state.get("step") == "shipment_cancelled" else ""))
-        status = "escalated"
         session.messages.append({"role": "agent", "text": reply})
-        return {"status": status, "reply": reply, "refund": None, "escalation": escalation,
+        return {"status": "escalated", "reply": reply, "refund": None, "escalation": escalation,
                 "attempts": result.get("attempts", 1),
-                "tool_calls": [{"name": "execute_refund", "ok": False,
-                                "attempts": result.get("attempts", 1)}]}
+                "tool_calls": [{"name": "execute_refund", "ok": False, "attempts": result.get("attempts", 1)}]}
 
     session.messages.append({"role": "agent", "text": reply})
-    session.history.append({"role": "model", "parts": [{"text": reply}]})
+    session.history.append({"role": "model", "parts": [{"text": reply[:HISTORY_CHARS]}]})
     return {"status": status, "reply": reply, "refund": result.get("refund"), "escalation": None,
             "attempts": result.get("attempts", 1),
             "tool_calls": [{"name": "execute_refund", "ok": bool(result.get("ok")),

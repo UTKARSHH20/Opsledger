@@ -17,6 +17,7 @@ import gemini
 import retrieval
 
 BASE = Path(__file__).parent
+BUILD = "plan-2"          # bumped when the shape of the agent changes; /api/healthz reports it
 app = FastAPI(title="OpsLedger")
 SESSIONS = {}
 
@@ -199,6 +200,7 @@ def healthz():
         conn.close()
     return {
         "ok": True,
+        "build": BUILD,
         "time": datetime.now().isoformat(timespec="seconds"),
         "orders": orders,
         "policy_documents": len({c["doc"] for c in retrieval.CHUNKS}),

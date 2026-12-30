@@ -146,11 +146,13 @@ Where the rules actually live:
 words the answer without the fee, would fail Part B and Part A at once, so three things do not
 depend on its judgement:
 
-1. **The tools run whether or not it feels like it.** On a message that names an order and asks for
-   a refund, the first round is sent with `toolConfig.functionCallingConfig.mode = ANY` and
-   `allowedFunctionNames = ["lookup_order"]`, and the round after that is forced to
-   `check_refund_eligibility`. Prose only becomes possible once the rules engine has answered. A
-   policy question is not forced, because there is no order to act on.
+1. **The plan is code.** `plan_turn()` in `agent.py` reads the message and the conversation before
+   any model call. An order id means look it up and run the refund rules; a refund with no order id
+   means ask for the id; anything else is a policy question. `run_plan()` then runs those tools
+   itself, and an allowed refund becomes a pending approval right there, so an approval exists
+   because the rules allowed it, not because a model offered one. Only then is the model asked, and
+   the tool results are in its prompt marked authoritative. It can still call extra tools of its
+   own.
 2. **The numbers are the engine's.** If the answer does not carry the refund amount, or carries a
    rupee figure near enough to be a wrong one, the engine's figure is added with the citation that
    supports it, and the answer says plainly which is which. The model cannot talk its way to a
@@ -297,8 +299,8 @@ refunds, `POST /api/demo/reseed` wipes the demo data and loads the seed again, a
 `x-goog-api-key` header, no SDK. It sends the system prompt, the conversation, the evidence
 sections, and the three function declarations.
 
-- The model words the answer, and on a message with no order in it, chooses freely whether to call
-  a tool. On a refund turn the code decides which tools run and in what order (see Part B).
+- The model words the answer. On a turn with an order in it, the code has already decided which
+  tools run and in what order (see Part B); on a policy question the model answers freely.
 - It cannot choose an amount, an eligibility result, whether to execute, or how many rounds to run.
 - If the model returns a citation that is not in the evidence, the citation is removed before the
   answer is shown.
