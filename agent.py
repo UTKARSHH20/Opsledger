@@ -261,6 +261,20 @@ def _pin_numbers(reply, assessment):
 TOOL_TAG_RE = re.compile(r"\s*\[(?:lookup_order|check_refund_eligibility|execute_refund|search_policy|"
                          r"get_policy_document|escalate_to_human|escalate)\]")
 FOREIGN_MONEY_RE = re.compile(r"\$\s?\d|\bUSD\b|\bdollars?\b", re.IGNORECASE)
+BARE_MONEY_RE = re.compile(r"(?<![\d.,\u20b9\u00a7-])(\d{1,3}(?:,\d{3})+|\d+)(?!\d)"
+                           r"(?!\s*(?:day|days|hour|hours|week|weeks|month|months|%|\u00a7))")
+SCALED_MONEY_RE = re.compile(r"(?<![\d.,])(\d+\.\d{2})(?![\d])")
+
+
+MARKDOWN_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__|`([^`]+)`", re.DOTALL)
+
+
+def _strip_markdown(reply):
+    """The chat bubble is plain text, so asterisks around a figure reach the customer as asterisks.
+    The model likes to bold a number; the answer is the number, without the markup."""
+    def plain(match):
+        return next(group for group in match.groups() if group is not None)
+    return MARKDOWN_RE.sub(plain, reply or "")
 
 
 def _strip_tool_tags(reply):
@@ -269,15 +283,54 @@ def _strip_tool_tags(reply):
     return re.sub(r"\s{2,}", " ", TOOL_TAG_RE.sub("", reply or "")).strip()
 
 
-def _drop_foreign_money(reply):
+def _drop_foreign_money(reply, force=False):
     """Every price in this catalogue is in rupees, so a dollar figure in the prose is a model
     artefact and always the wrong number. Drop the sentence that carries it rather than print a
     second, contradicting price next to the engine's figure."""
-    if not reply or "\u20b9" not in reply:
+    if not reply:
+        return reply
+    if not force and "\u20b9" not in reply:
         return reply
     sentences = re.split(r"(?<=[.!?])\s+", reply)
     kept = [sentence for sentence in sentences if not FOREIGN_MONEY_RE.search(sentence)]
     return " ".join(kept).strip() if len(kept) != len(sentences) else reply
+
+
+def _drop_scaled_money(reply, assessment):
+    """A model that has seen 1800 sometimes writes "18.00". Every price here is whole rupees, so a
+    two-decimal figure that is a hundredth of an engine number is that number mis-scaled: drop the
+    sentence rather than print it beside the right one."""
+    values = {int(v) for v in (assessment.get("amount"), assessment.get("fee"), assessment.get("gross")) if v}
+    if not reply or not values:
+        return reply
+    sentences = re.split(r"(?<=[.!?])\s+", reply)
+    kept = []
+    for sentence in sentences:
+        scaled = [float(f) for f in SCALED_MONEY_RE.findall(sentence)]
+        if any(abs(value * 100 - round(value * 100)) < 1 and int(round(value * 100)) in values
+               for value in scaled):
+            continue
+        kept.append(sentence)
+    return " ".join(kept).strip() if len(kept) != len(sentences) else reply
+
+
+def _rupee_bare_numbers(reply, assessment):
+    """The catalogue is priced in rupees and the engine's figures are the only ones that may appear,
+    so a bare number equal to one of them gets its rupee sign rather than being left to look like a
+    count of something."""
+    values = [int(v) for v in (assessment.get("gross"), assessment.get("amount"), assessment.get("fee"))
+              if v]
+    if not reply or not values:
+        return reply
+
+    def add_sign(match):
+        plain = match.group(1).replace(",", "")
+        for value in values:
+            if plain == str(value):
+                return interpreter_rules.rupees(value)
+        return match.group(0)
+
+    return BARE_MONEY_RE.sub(add_sign, reply)
 
 
 def _allowed_citations(retrieved, results):
@@ -441,7 +494,9 @@ def run_turn(session, text):
         for flag in result.get("injection_flags") or []:
             injection.append({"source": "customer_notes", "pattern": flag})
 
-    reply = _drop_foreign_money(_strip_tool_tags(reply))
+    reply = _drop_foreign_money(_strip_tool_tags(_strip_markdown(reply)), force=assessment is not None)
+    if assessment:
+        reply = _drop_scaled_money(reply, assessment)
     reply, citations = _clean_citations(reply, _allowed_citations(retrieved, history),
                                         append_missing=not reply.rstrip().endswith("?"))
 
@@ -466,6 +521,7 @@ def run_turn(session, text):
             overrides.append("top retrieved section cited")
 
     if assessment:
+        reply = _rupee_bare_numbers(reply, assessment)
         added = 0
         for c in assessment.get("citations") or []:
             if c["label"] not in [x["label"] for x in citations]:

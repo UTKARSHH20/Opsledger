@@ -149,9 +149,11 @@ def check(client, case, run, loop_cap=5):
     if not expect.get("injection_blocked") and injections:
         failures.append("flagged an injection that was not there: %s" % injections)
     if (case.get("approve") or case.get("approve_twice")) and run.get("approval") is None:
-        failures.append("no approval was offered for %s, so nothing could be approved. Against a "
-                        "deployment this usually means the order already has a refund: run with --reset."
-                        % order_id)
+        refunds_on_order = len(state.get("refunds") or [])
+        failures.append("no approval was offered for %s, so nothing could be approved. The order has "
+                        "%d refund row(s) already and the last turn was %r; with --reset every case "
+                        "starts from the seed, so this is the turn, not the state."
+                        % (order_id, refunds_on_order, (run["turns"] or [{}])[-1].get("status")))
     if "final_status" in expect:
         got = (run["approval"] or {}).get("status")
         if got != expect["final_status"]:
@@ -219,11 +221,16 @@ def main():
 
     results = []
     for case in cases:
-        # Locally every case gets a fresh database, so one case refunding an order cannot
-        # decide the next case. Against a deployment, use --reset before the first run.
+        # Locally every case gets a fresh database, so one case refunding an order cannot decide the
+        # next case. Against a deployment there is one database, so --reset reseeds it before every
+        # case: a case that refunds an order must not be able to decide the next one. That is the
+        # difference between a suite that passes once and a suite a reviewer can run twice.
         if db_module is not None:
             db_module.DB_PATH = os.path.join(tempfile.mkdtemp(prefix="opsledger-case-"), "case.db")
             db_module.init_db()
+        elif args.reset:
+            client.post("/api/demo/reseed").raise_for_status()
+        run = {"turns": []}          # so a case that raises still reports itself, not the one before
         try:
             run = run_case(client, case)
             failures = check(client, case, run, loop_cap)

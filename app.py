@@ -17,7 +17,7 @@ import gemini
 import retrieval
 
 BASE = Path(__file__).parent
-BUILD = "plan-5"          # bumped when the shape of the agent changes; /api/healthz reports it
+BUILD = "plan-7"          # bumped when the shape of the agent changes; /api/healthz reports it
 app = FastAPI(title="OpsLedger")
 SESSIONS = {}
 

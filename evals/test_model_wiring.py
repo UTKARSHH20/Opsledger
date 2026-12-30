@@ -243,6 +243,37 @@ check("the turn is awaiting approval, not escalated",
 check("the model is told why", any("approval gate" in o for o in out["overrides"]), out["overrides"])
 tools.HANDLERS["execute_refund"] = _real_executor
 
+# ---------- 7e. the model's money hygiene: one currency, the engine's scale ----------
+out, bodies, session = run("Refund ORD-1016 please",
+                           script=[{"when": "first", "parts": [
+                               {"text": "The restocking fee for order ORD-1016 is $300. This is based on "
+                                        "a return requested late [ADDENDUM-2026-03-01 \u00a72]. "
+                                        "Refund: \u20b92,700, being \u20b93,000 less a \u20b9300 fee "
+                                        "[REFUND-POLICY \u00a73]."}]}])
+check("a dollar figure is dropped once the answer is in rupees", "$" not in out["reply"], out["reply"])
+check("the rupee figures survive", "2,700" in out["reply"], out["reply"])
+
+out, bodies, session = run("Refund ORD-1002 please",
+                           script=[{"when": "first", "parts": [
+                               {"text": "Your refund of 4500 for order ORD-1002 is eligible with no fee."}]}])
+check("a bare number that is the engine's amount gets its rupee sign", "\u20b94,500" in out["reply"], out["reply"])
+
+out, bodies, session = run("Refund ORD-1007 please",
+                           script=[{"when": "first", "parts": [
+                               {"text": "Your refund of 18.00 after a 2.00 restocking fee is waiting for "
+                                        "approval [REFUND-POLICY \u00a73]."}]}])
+check("a mis-scaled figure is dropped, not printed beside the right one",
+      "18.00" not in out["reply"] and "2.00" not in out["reply"], out["reply"])
+check("the engine's line is still there", "1,800" in out["reply"], out["reply"])
+
+# ---------- 7f. the bubble is plain text, so bold markup must not survive ----------
+out, bodies, session = run("Refund ORD-1007 please",
+                           script=[{"when": "first", "parts": [
+                               {"text": "The cap is **25,000 INR** and the fee is `10%` "
+                                        "[REFUND-POLICY \u00a77]."}]}])
+check("bold markup is stripped from the prose", "**" not in out["reply"], out["reply"])
+check("the figure it bolded survives", "25,000 INR" in out["reply"], out["reply"])
+
 # ---------- 8. a model that dies leaves the planned answer standing ----------
 def dying(url, headers=None, timeout=None, **kwargs):
     import httpx

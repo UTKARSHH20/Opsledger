@@ -135,7 +135,7 @@ Where the rules actually live:
 | Refund cap (tier and absolute) | `policy.py` | `TIER_CAP`, `ABSOLUTE_CAP` |
 | Fraud review thresholds | `policy.py` | `FRAUD_AMOUNT`, `FRAUD_REFUNDS_IN_30D` |
 | One refund per order | `policy.py` and `refunds.idempotency_key UNIQUE` | `evaluate()`, schema |
-| Approval gating | `tools.py` | `execute_refund` refuses without `human_approved` |
+| Approval gating | `tools.py` and `agent.py` | `execute_refund` refuses without `human_approved`, and `_dispatch_from_model` refuses to dispatch it from a chat turn at all: `POST /api/approve` is the only route |
 | Idempotency | `tools.py` + `db.py` | key on the approval, `UNIQUE` index in the schema |
 | Loop cap | `agent.py` | `MAX_ROUNDS = 5` |
 | Retries | `tools.py` | `MAX_ATTEMPTS = 3`, `BACKOFF_BASE` |
@@ -143,7 +143,7 @@ Where the rules actually live:
 | Injection refusal | `safety.py` | `PATTERNS`, `scan()`, `wrap_untrusted()` |
 
 **The model words it, the code holds the facts.** A model that declines to look an order up, or
-words the answer without the fee, would fail Part B and Part A at once, so three things do not
+words the answer without the fee, would fail Part B and Part A at once, so four things do not
 depend on its judgement:
 
 1. **The plan is code.** `plan_turn()` in `agent.py` reads the message and the conversation before
@@ -160,8 +160,12 @@ depend on its judgement:
 3. **The citations are the rules that fired.** Every document and section `policy.py` used goes into
    the answer's citations whether the model quoted it or not, so the addendum cannot go missing
    from a fee answer.
+4. **A chat turn cannot move money.** `_dispatch_from_model()` in `agent.py` refuses to dispatch
+   `execute_refund` from a chat turn, whatever the model asks for, and counts the attempt in
+   `blocked_executions` on `/api/healthz`. A refund is executed from `POST /api/approve` and
+   nowhere else, so "the model decided to refund" is not a state this app can reach.
 
-When any of those three overrides the model, the reply carries a small `checked by code` chip and
+When any of those four overrides the model, the reply carries a small `checked by code` chip and
 the response records it in `overrides`, so the difference between what the model said and what the
 engine decided is visible rather than hidden.
 
@@ -227,7 +231,8 @@ instruction in a note cannot change a number even if the model were fooled.
 ```
 python evals/run_evals.py                              # local, a throwaway database per case
 python evals/run_evals.py --base-url https://...       # against the deployed instance
-python evals/run_evals.py --base-url https://... --reset   # reseed it first
+python evals/run_evals.py --base-url https://... --reset   # reseed before every case
+python evals/run_evals.py --base-url https://... --show-replies   # print what the agent said
 python evals/run_evals.py --only A,B,E                 # just those groups
 ```
 
@@ -236,9 +241,12 @@ HTTP API through FastAPI's test client, and asserts on structured fields (status
 calls, refund rows, amounts) plus a few phrases in the reply. Exit code 1 if any case fails.
 
 Against a deployment it talks HTTP to the same endpoints, so the model path is exercised where the
-key actually lives. `--reset` calls `POST /api/demo/reseed` first, which is there because the C
-cases refund orders and a second run needs those orders clean again. Without it, a second run tells
-you exactly that instead of failing quietly.
+key actually lives. `--reset` calls `POST /api/demo/reseed` before every case, because the C cases
+refund orders as they go: without it the second case in the group finds an order that is already
+refunded and no approval is offered. Reseeding per case is what makes the suite pass twice in a row,
+which is the only kind of suite a reviewer trusts. `--show-replies` prints the agent's own words,
+and each group line reports how many of its turns the model actually answered, so a pass cannot hide
+a turn that quietly fell back to the rules.
 
 Last run: **15/15**, 3/3 in every group. Model mode for that run: **rules (no GEMINI_API_KEY)**.
 
