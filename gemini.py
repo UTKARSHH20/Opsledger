@@ -22,18 +22,22 @@ ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateC
 # gemini-2.5-flash is deliberately absent: Google marks it deprecated, routes it to another model
 # and limits it to projects that already used it. The models page recommends Gemini Helium or
 # 3.5 Flash-Lite for anything new.
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
-FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-neon"]
+# gemini-4-neon goes first: it is the one that answers fastest when a project is throttled, and
+# Google describes it as the fast frontier model, so a degraded project costs 300ms not 45s.
+DEFAULT_MODEL = "gemini-4-neon"
+FALLBACK_MODELS = ["gemini-4-neon", "gemini-3.5-flash-lite", "gemini-helium"]
 
 CONNECT_TIMEOUT = 10.0                                  # a connect that hangs is a network problem
 READ_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT_SECONDS", "60"))   # a slow model is not a dead one
 COOLDOWN_SECONDS = int(os.environ.get("GEMINI_COOLDOWN_SECONDS", "60"))
 MAX_COOLDOWN_SECONDS = 900        # after repeated failures, stop paying the timeout every minute
+QUOTA_COOLDOWN_SECONDS = int(os.environ.get("GEMINI_QUOTA_COOLDOWN_SECONDS", "600"))
 
 _working_model = None
 _last_error = None
 _last_error_at = 0.0
 _failures = 0
+_quota_until = 0.0
 
 
 def _cooldown():
@@ -68,6 +72,8 @@ def should_attempt():
     then try again after the cooldown rather than staying on it all day."""
     if not enabled():
         return False
+    if time.time() < _quota_until:
+        return False          # the project's free-tier quota is spent; do not hammer it
     if _last_error and (time.time() - _last_error_at) < _cooldown():
         return False
     return True
@@ -76,6 +82,8 @@ def should_attempt():
 def mode():
     """What the app is doing right now: gemini, or the rule fallback and why."""
     if not enabled():
+        return "rules"
+    if time.time() < _quota_until:
         return "rules"
     if _last_error and (time.time() - _last_error_at) < _cooldown():
         return "rules"
@@ -91,6 +99,7 @@ def status():
         "cooldown_remaining": max(0, int(_cooldown() - (time.time() - _last_error_at)))
         if (_last_error and enabled()) else 0,
         "failures_since_success": _failures,
+        "quota_cooldown_remaining": max(0, int(_quota_until - time.time())),
         "connect_timeout": CONNECT_TIMEOUT,
         "read_timeout": READ_TIMEOUT,
     }
@@ -106,8 +115,8 @@ def _body(system_prompt, contents, declarations):
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
         "tools": [{"functionDeclarations": declarations}],
-        "generationConfig": {},
     }
+    body["generationConfig"] = {}
     # Temperature is ignored by the newer models and only sent when explicitly asked for, so a
     # model that rejects it cannot break the call.
     temperature = os.environ.get("GEMINI_TEMPERATURE")
@@ -132,7 +141,7 @@ def _post(model, body, read_timeout):
 
 def generate(system_prompt, contents, declarations):
     """Return {"text": str, "function_calls": [{"name","args"}]}. Raises GeminiError."""
-    global _working_model, _last_error, _last_error_at, _failures
+    global _working_model, _last_error, _last_error_at, _failures, _quota_until
     if not enabled():
         raise GeminiError("GEMINI_API_KEY is not set")
 
@@ -152,6 +161,15 @@ def generate(system_prompt, contents, declarations):
             _working_model = model
             _last_error, _last_error_at, _failures = None, 0.0, 0
             return _parse(resp.json())
+
+        if resp.status_code == 429:
+            # The project's quota is spent. Every model shares it, so stop here, park the app on
+            # the rule fallback, and do not try again for a while.
+            _quota_until = time.time() + QUOTA_COOLDOWN_SECONDS
+            _last_error = "quota: %s" % resp.text[:200]
+            _last_error_at = time.time()
+            _failures += 1
+            raise GeminiError(_last_error)
 
         error = "%s -> HTTP %s %s" % (model, resp.status_code, resp.text[:200])
         if resp.status_code == 404 or "not found" in resp.text.lower():

@@ -68,14 +68,17 @@ function addMessage(role, text, extra = {}) {
   $("chat").scrollTop = $("chat").scrollHeight;
 }
 
-function setMode(mode, model) {
+function setMode(mode, model, lastError) {
   const badge = $("mode-badge");
   if (mode === "gemini") {
     badge.className = "badge live";
     badge.textContent = "gemini" + (model ? " · " + model : "");
+    badge.title = "";
   } else {
     badge.className = "badge rules";
-    badge.textContent = "rule fallback (no key)";
+    // Say which kind of fallback it is: no key at all, or a key that is failing.
+    badge.textContent = lastError ? "rule fallback · model error" : "rule fallback (no key)";
+    badge.title = lastError || "GEMINI_API_KEY is not set";
   }
 }
 
@@ -172,7 +175,7 @@ function pill(value) {
 
 async function refresh() {
   const data = await api("/api/state");
-  setMode(data.mode, data.model);
+  setMode(data.mode, data.model, data.last_error);
 
   const refunded = new Set(data.refunds.map((r) => r.order_id));
   const body = $("orders-body");

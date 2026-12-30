@@ -43,41 +43,35 @@ ARGS = {
 DECLARATIONS = [
     {
         "name": "lookup_order",
-        "description": "Read one order with its account tier, shipment status and any past refunds.",
+        "description": "Read one order: item, amount, region, shipment, account tier, past refunds.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "order_id": {"type": "string", "description": "Order ID such as ORD-1002."},
-            },
+            "properties": {"order_id": {"type": "string", "description": "Order ID, e.g. ORD-1002."}},
             "required": ["order_id"],
         },
     },
     {
         "name": "check_refund_eligibility",
-        "description": (
-            "Run the refund rules for an order and get the amount, the reason code and the policy "
-            "citations. Use this for every amount you quote."
-        ),
+        "description": ("Run the refund rules for an order. Returns amount, fee, reason code and "
+                        "citations. Use it for every amount you quote."),
         "parameters": {
             "type": "object",
             "properties": {
-                "order_id": {"type": "string", "description": "Order ID such as ORD-1002."},
-                "reason": {"type": "string", "description": "What the customer says is wrong, in their words."},
+                "order_id": {"type": "string", "description": "Order ID, e.g. ORD-1002."},
+                "reason": {"type": "string", "description": "What the customer says is wrong."},
             },
             "required": ["order_id"],
         },
     },
     {
         "name": "execute_refund",
-        "description": (
-            "Issue the refund for an approval a human has clicked. Refuses without one. "
-            "Takes no amount: the amount comes from the approval."
-        ),
+        "description": ("Issue the refund for an approval a human has clicked. Refuses without "
+                        "one. Takes no amount: the amount comes from the approval."),
         "parameters": {
             "type": "object",
             "properties": {
                 "order_id": {"type": "string", "description": "Order ID the approval is for."},
-                "approval_id": {"type": "string", "description": "The approval id from check_refund_eligibility."},
+                "approval_id": {"type": "string", "description": "Approval id from check_refund_eligibility."},
             },
             "required": ["order_id", "approval_id"],
         },

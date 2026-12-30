@@ -43,17 +43,18 @@ The form asks which parts work. Only tick what you have seen work yourself.
 | D. Eval runner, 15 cases, one command | Works | `python evals/run_evals.py` |
 | D. Pass rate per group | Works | Table below, from the last run |
 | Live app: one screen, 3 presets, chaos toggle, approval popup, tables | Works | Screenshots taken from a real browser session |
-| Gemini model path | **Wired, not run against a real key** | See "The model path" below |
+| Gemini model path | **Request accepted, no successful generation yet** | See "The model path" below |
 
 ### Not finished, or not true yet
 
-- **The Gemini path has not been run against a valid key.** No key was available while this was
-  built. It is wired to `POST /v1beta/models/{model}:generateContent` with function declarations,
-  it was checked against a live 400 from a bad key, and the whole tool loop was checked with a
-  recorded Gemini response (`python evals/test_model_wiring.py`, 10 checks). What is unproven is
-  the model's own choice of tool and wording. If the call fails for any reason the app falls back
-  to the rule based interpreter and the badge in the header says `rule fallback`, so the app never
-  dies on a bad key.
+- **The Gemini path has not produced a successful answer yet.** With a real key the request is
+  accepted: Google authenticates it, parses it and counts its input tokens, which is why the reply
+  came back as HTTP 429 "quota exceeded for generate_content_free_tier_input_token". That proves
+  the request is well formed and the key is real. It does not prove the model's own choice of tool
+  or wording, because no call has got past the quota. Everything else about the path is tested:
+  the tool loop runs against a recorded Gemini response (`python evals/test_model_wiring.py`, 10
+  checks), and a bad key falls back to the rule interpreter in 41ms. When the model is unavailable
+  the badge in the header says `rule fallback`, so the app never dies on a key or a quota.
 - **Not deployed.** No hosting account was used. `render.yaml` is in the repo; the steps are below.
 - **No login.** Anyone with the link can chat with it. That is fine for a take-home, not for
   production.
@@ -275,10 +276,26 @@ sections, and the three function declarations.
   based interpreter and the header badge says `rule fallback`. `GEMINI_MODEL` is tried first, then
   a short list, and the first one that answers is remembered.
 
-**Model.** The default is `gemini-3.5-flash-lite`. `gemini-2.5-flash` is deliberately not in the
-list: Google's models page marks it deprecated, routes it to another model and limits it to
-projects that already used it, and recommends Gemini Helium or 3.5 Flash-Lite for anything new.
-`gemini-helium` and `gemini-4-neon` are the two fallbacks, both current ids on that page.
+**Model.** The default is `gemini-4-neon`, then `gemini-3.5-flash-lite`, then `gemini-helium`.
+Neon goes first because it is the one that answers fastest when a project is throttled: on an
+exhausted quota it returns 429 in 300ms where the others sat on a read timeout for 45 seconds.
+`gemini-2.5-flash` is deliberately absent. Google's models page marks it deprecated, routes it to
+another model and limits it to projects that already used it, and recommends Gemini Helium or 3.5
+Flash-Lite for anything new.
+
+**Quota.** This runs on Gemini's free tier, and that tier has a token quota per project, counted
+in input tokens. When it is spent, every model returns HTTP 429 and the app cannot reach the model
+at all. That is a quota limit, not a failure of the agent, and the app treats it as one: it parks
+the model path for ten minutes (`GEMINI_QUOTA_COOLDOWN_SECONDS`), answers from the rule
+interpreter meanwhile, and the header badge says `rule fallback`. A key from a fresh project, or
+billing enabled on the existing one, brings the model straight back with no code change.
+
+**What a turn costs.** A policy question is one call, about 2.9 KB of request, roughly 700 tokens.
+A refund turn is three calls (lookup, eligibility, answer) totalling about 11.4 KB, roughly 2,850
+tokens, because `generateContent` is stateless and every round resends the system prompt, the tool
+declarations and the evidence. Three things keep that down: evidence is capped at three sections
+of 400 characters, conversation history at three turns of 500 characters, and a tool result goes
+back to the model trimmed to its decision and citation labels, without the audit trail.
 
 **Timeouts, because a slow model is not a dead one.** `generateContent` sends no bytes until it is
 finished, so a model that thinks for 30 seconds looks exactly like a network that dropped. The

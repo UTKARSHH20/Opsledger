@@ -19,7 +19,9 @@ import retrieval
 import safety
 import tools
 
-MAX_ROUNDS = 6          # hard cap on model <-> tool rounds inside one user message
+MAX_ROUNDS = 5          # hard cap on model <-> tool rounds inside one user message
+HISTORY_TURNS = 3       # how many past messages are replayed to the model
+HISTORY_CHARS = 500     # and how much of each one
 
 ORDER_ID_RE = re.compile(r"ORD-[A-Z0-9-]+", re.I)
 CITATION_RE = re.compile(r"([A-Z][A-Z0-9-]{2,})\s*\u00a7\s*(\d+)")
@@ -141,7 +143,7 @@ def run_turn(session, text):
     session.injection_blocked = safety.scan(text, "user_message")
     _log_injection(session.injection_blocked)
 
-    retrieved = retrieval.search(text)
+    retrieved = retrieval.search(text, k=3)
     has_order = bool(ORDER_ID_RE.search(text))
 
     # --- the "I don't know" gate, in code -------------------------------------
@@ -150,8 +152,9 @@ def run_turn(session, text):
                                "No document covers: %s" % text[:300])
         reply = ("I don't have a policy that covers that, and I won't guess at it. "
                  "I've escalated it to a human reviewer with your question.")
-        session.history.append({"role": "user", "parts": [{"text": text}]})
-        session.history.append({"role": "model", "parts": [{"text": reply}]})
+        session.history.append({"role": "user", "parts": [{"text": text[:HISTORY_CHARS]}]})
+        session.history.append({"role": "model", "parts": [{"text": reply[:HISTORY_CHARS]}]})
+        session.history = session.history[-(HISTORY_TURNS * 2):]
         return _response(session, "abstained", reply, escalations=[escalation])
 
     # --- pick the interpreter -------------------------------------------------
@@ -278,9 +281,11 @@ def run_turn(session, text):
             status = "needs_info"
 
     # Remember the turn as plain text, so the next turn has the conversation but not the tool noise.
-    session.history.append({"role": "user", "parts": [{"text": text}]})
-    session.history.append({"role": "model", "parts": [{"text": reply}]})
-    session.history = session.history[-12:]
+    # Only the last few turns go back to the model, and only the first 500 characters of each.
+    # The whole conversation still shows on screen; the model does not need all of it to answer.
+    session.history.append({"role": "user", "parts": [{"text": text[:HISTORY_CHARS]}]})
+    session.history.append({"role": "model", "parts": [{"text": reply[:HISTORY_CHARS]}]})
+    session.history = session.history[-(HISTORY_TURNS * 2):]
 
     return _response(session, status, reply, tool_calls=tool_calls, citations=citations,
                      escalations=escalations, rounds_used=rounds_used,
