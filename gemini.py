@@ -18,6 +18,8 @@ import time
 import httpx
 
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
+EMBED_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/%s:embedContent"
+EMBED_DEFAULT_MODEL = "text-embedding-004"
 
 # gemini-2.5-flash is deliberately absent: Google marks it deprecated, routes it to another model
 # and limits it to projects that already used it. The models page recommends Gemini Helium or
@@ -38,6 +40,14 @@ QUOTA_COOLDOWN_SECONDS = int(os.environ.get("GEMINI_QUOTA_COOLDOWN_SECONDS", "60
 UNAVAILABLE_COOLDOWN_SECONDS = int(os.environ.get("GEMINI_UNAVAILABLE_COOLDOWN_SECONDS", "20"))
 
 _working_model = None
+
+# Counters for the metrics view. They count what actually happened: one per HTTP POST to the
+# model, the milliseconds it took, and the tokens the response reported. Read with counters().
+_calls = 0
+_call_ms = 0.0
+_embed_calls = 0
+_usage = {"prompt": 0, "output": 0, "total": 0, "reported": 0}
+
 _last_error = None
 _last_error_at = 0.0
 _failures = 0
@@ -115,6 +125,14 @@ def status():
     }
 
 
+def counters():
+    """A snapshot of what the model path has done so far. Used by the trace and metrics views."""
+    return {"calls": _calls, "embed_calls": _embed_calls, "ms": round(_call_ms, 1),
+            "prompt_tokens": _usage["prompt"],
+            "output_tokens": _usage["output"], "total_tokens": _usage["total"],
+            "usage_calls": _usage["reported"]}
+
+
 def _candidates():
     first = model_name()
     return [first] + [m for m in FALLBACK_MODELS if m != first]
@@ -140,13 +158,19 @@ def _body(system_prompt, contents, declarations):
 
 
 def _post(model, body, read_timeout):
-    return httpx.post(
-        ENDPOINT % model,
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key()},
-        json=body,
-        timeout=httpx.Timeout(connect=CONNECT_TIMEOUT, read=read_timeout, write=CONNECT_TIMEOUT,
-                              pool=CONNECT_TIMEOUT),
-    )
+    global _calls, _call_ms
+    started = time.time()
+    _calls += 1
+    try:
+        return httpx.post(
+            ENDPOINT % model,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key()},
+            json=body,
+            timeout=httpx.Timeout(connect=CONNECT_TIMEOUT, read=read_timeout, write=CONNECT_TIMEOUT,
+                                  pool=CONNECT_TIMEOUT),
+        )
+    finally:
+        _call_ms += (time.time() - started) * 1000.0
 
 
 def generate(system_prompt, contents, declarations):
@@ -219,7 +243,51 @@ def generate(system_prompt, contents, declarations):
     raise GeminiError(_last_error or error or "no model accepted the request")
 
 
+def embed(text, model=None):
+    """One embedding vector for one piece of text. Raises GeminiError.
+
+    Only ever called for a query at request time, or by scripts/build_embeddings.py to build the
+    document vectors offline. It is a separate endpoint from generateContent and is counted
+    separately, so "model calls" in the metrics never silently includes embeddings.
+    """
+    global _embed_calls, _call_ms
+    if not enabled():
+        raise GeminiError("GEMINI_API_KEY is not set")
+    name = (model or os.environ.get("GEMINI_EMBED_MODEL") or EMBED_DEFAULT_MODEL).strip()
+    body = {"model": "models/%s" % name, "content": {"parts": [{"text": text}]}}
+    started = time.time()
+    _embed_calls += 1
+    try:
+        resp = httpx.post(
+            EMBED_ENDPOINT % name,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key()},
+            json=body,
+            timeout=httpx.Timeout(connect=CONNECT_TIMEOUT, read=READ_TIMEOUT, write=CONNECT_TIMEOUT,
+                                  pool=CONNECT_TIMEOUT),
+        )
+    except httpx.HTTPError as exc:
+        raise GeminiError("%s: %s" % (type(exc).__name__, exc))
+    finally:
+        _call_ms += (time.time() - started) * 1000.0
+    if resp.status_code != 200:
+        raise GeminiError("%s -> HTTP %s %s" % (name, resp.status_code, resp.text[:180]))
+    values = ((resp.json().get("embedding") or {}).get("values")) or []
+    if not values:
+        raise GeminiError("%s returned no embedding values" % name)
+    return [float(v) for v in values]
+
+
 def _parse(data):
+    global _usage
+    # usageMetadata is only present when the API returns it. When it is absent nothing is counted,
+    # so a missing figure stays missing instead of becoming a zero someone might average.
+    usage = data.get("usageMetadata") or {}
+    if usage:
+        _usage["prompt"] += int(usage.get("promptTokenCount") or 0)
+        _usage["output"] += int(usage.get("candidatesTokenCount") or 0)
+        _usage["total"] += int(usage.get("totalTokenCount") or 0)
+        _usage["reported"] += 1
+
     candidates = data.get("candidates") or []
     if not candidates:
         raise GeminiError("Gemini returned no candidates: %s" % json.dumps(data)[:200])

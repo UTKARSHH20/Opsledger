@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OpsLedger | request trace</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --panel: #ffffff; --line: #e2e5ea; --ink: #16181d; --ink-soft: #5b6472;
+    --ink-faint: #8b93a1; --accent: #2450d8; --green: #0f7a4f; --amber: #9a5b00; --red: #b42318;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 12px; padding: 12px 20px;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: -0.01em; }
+  header .sub { color: var(--ink-faint); font-size: 12.5px; }
+  header .spacer { flex: 1; }
+  header a { color: var(--accent); font-size: 13px; text-decoration: none; }
+  header a:hover { text-decoration: underline; }
+  main { padding: 14px 20px 40px; display: grid; gap: 14px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  .panel-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .panel-head h2 { font-size: 13px; margin: 0; font-weight: 600; }
+  .panel-head .meta { margin-left: auto; font-size: 12px; color: var(--ink-faint); }
+  .panel-body { padding: 12px 14px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 5px 10px 5px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; vertical-align: top; }
+  th { color: var(--ink-faint); font-weight: 500; }
+  td.num, th.num { text-align: right; padding-right: 14px; }
+  .cols { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 14px; align-items: start; }
+  #sessions { list-style: none; margin: 0; padding: 0; max-height: 70vh; overflow: auto; }
+  #sessions li { padding: 8px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  #sessions li:hover { background: #fafbfc; }
+  #sessions li.on { background: #eef2ff; }
+  #sessions .sid { font-family: var(--mono); font-size: 11.5px; color: var(--ink-soft); }
+  #sessions .q { font-size: 12px; color: var(--ink-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .turn { border-bottom: 1px solid var(--line); padding: 14px; }
+  .turn:last-child { border-bottom: 0; }
+  .turn-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .turn-head .n { font-family: var(--mono); font-size: 12px; color: var(--ink-faint); }
+  .chip { font-size: 11px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--ink-soft); background: #fafbfc; }
+  .chip.ok { color: var(--green); border-color: #bfe3d1; background: #e8f6ef; }
+  .chip.warn { color: var(--amber); border-color: #f0d8ae; background: #fdf3e2; }
+  .chip.bad { color: var(--red); border-color: #f3c9c4; background: #fdecea; }
+  .q { font-weight: 600; margin: 0 0 6px; }
+  .label { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-faint); margin: 12px 0 4px; }
+  .reply { background: #fafbfc; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; white-space: pre-wrap; }
+  .raw { color: var(--ink-faint); font-size: 12px; }
+  code, .mono { font-family: var(--mono); font-size: 11.5px; }
+  pre { margin: 4px 0 0; padding: 8px 10px; background: #fafbfc; border: 1px solid var(--line); border-radius: 8px;
+        overflow: auto; max-height: 260px; font-family: var(--mono); font-size: 11.5px; }
+  .scores { display: grid; gap: 2px; }
+  .score-row { display: grid; grid-template-columns: 190px 60px minmax(0, 1fr); gap: 8px; font-size: 12px; }
+  .score-row .bar { color: var(--ink-faint); }
+  .empty { padding: 16px 14px; color: var(--ink-faint); font-size: 13px; }
+  .hint { color: var(--ink-faint); font-size: 12px; margin-top: 6px; }
+  details summary { cursor: pointer; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>OpsLedger trace</h1>
+  <span class="sub">read-only: how one request reached its answer</span>
+  <span class="spacer"></span>
+  <a href="/">back to the chat</a>
+</header>
+
+<main>
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Metrics</h2>
+      <span class="meta" id="metrics-meta">loading</span>
+    </div>
+    <div class="panel-body" id="metrics"></div>
+  </section>
+
+  <section class="cols">
+    <div class="panel">
+      <div class="panel-head"><h2>Conversations</h2><span class="meta" id="session-count"></span></div>
+      <ul id="sessions"></ul>
+      <div class="empty" id="sessions-empty">No traced turns yet. Ask the agent something first.</div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Requests</h2><span class="meta" id="turns-meta"></span></div>
+      <div id="turns"><div class="empty">Pick a conversation on the left.</div></div>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function fmt(value, suffix) {
+  if (value === null || value === undefined) return "unavailable";
+  return value + (suffix || "");
+}
+
+async function getJSON(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(url + " -> HTTP " + resp.status);
+  return resp.json();
+}
+
+function metricsRow(label, b) {
+  const tr = el("tr");
+  tr.appendChild(el("td", "", label));
+  tr.appendChild(el("td", "num", fmt(b.turns)));
+  tr.appendChild(el("td", "num", fmt(b.latency_ms.avg, " ms")));
+  tr.appendChild(el("td", "num", fmt(b.latency_ms.p50, " ms")));
+  tr.appendChild(el("td", "num", fmt(b.latency_ms.p95, " ms")));
+  tr.appendChild(el("td", "num", fmt(b.retrieval_ms.p50, " ms")));
+  tr.appendChild(el("td", "num", fmt(b.model_calls.total)));
+  tr.appendChild(el("td", "num", fmt(b.tool_calls.total)));
+  const t = b.tokens;
+  tr.appendChild(el("td", "num", t.available ? String(t.total) : "unavailable"));
+  return tr;
+}
+
+function renderMetrics(data) {
+  const host = document.getElementById("metrics");
+  host.textContent = "";
+  const table = el("table");
+  const head = el("tr");
+  ["Mode", "Turns", "Latency avg", "p50", "p95", "Retrieval p50", "Model calls", "Tool calls", "Tokens"]
+    .forEach(function (h, i) { head.appendChild(el("th", i ? "num" : "", h)); });
+  table.appendChild(head);
+  table.appendChild(metricsRow("all modes", data.overall));
+  Object.keys(data.by_mode).forEach(function (mode) {
+    table.appendChild(metricsRow(mode + " - " + data.by_mode[mode].label, data.by_mode[mode]));
+  });
+  host.appendChild(table);
+  host.appendChild(el("div", "hint", data.note));
+  document.getElementById("metrics-meta").textContent =
+    data.turns + " turn(s) | modes seen: " + (data.modes_seen.join(", ") || "none");
+}
+
+function renderSessions(sessions, onPick) {
+  const list = document.getElementById("sessions");
+  list.textContent = "";
+  document.getElementById("sessions-empty").style.display = sessions.length ? "none" : "block";
+  document.getElementById("session-count").textContent = sessions.length + " total";
+  sessions.forEach(function (s) {
+    const li = el("li");
+    li.appendChild(el("div", "sid", s.session_id));
+    li.appendChild(el("div", "q", s.turns + " turn(s) | " + (s.last_mode || "?") + " | " + (s.last_query || "")));
+    li.addEventListener("click", function () {
+      Array.prototype.forEach.call(list.children, function (c) { c.classList.remove("on"); });
+      li.classList.add("on");
+      onPick(s.session_id);
+    });
+    list.appendChild(li);
+  });
+}
+
+function chips(record) {
+  const row = el("div", "turn-head");
+  row.appendChild(el("span", "n", "#" + record.turn + " " + record.at));
+  const modeCls = record.mode === "gemini" ? "ok" : (record.mode === "rules" ? "warn" : "");
+  row.appendChild(el("span", "chip " + modeCls, "answered by: " + record.mode));
+  row.appendChild(el("span", "chip", "status: " + record.status));
+  if (record.plan && record.plan.kind) row.appendChild(el("span", "chip", "plan: " + record.plan.kind));
+  if (record.approval) row.appendChild(el("span", "chip warn", "approval required"));
+  if (record.escalations.length) row.appendChild(el("span", "chip bad", "escalated"));
+  if (record.retries) row.appendChild(el("span", "chip warn", record.retries + " retr" + (record.retries === 1 ? "y" : "ies")));
+  if (record.retrieval && record.retrieval.fallback) {
+    row.appendChild(el("span", "chip warn", "retrieval fell back to tf-idf: " + (record.retrieval.fallback_reason || "no vectors")));
+  }
+  if (record.grounding && !record.grounding.ok) row.appendChild(el("span", "chip bad", "grounding failed"));
+  const t = record.timings;
+  row.appendChild(el("span", "chip", fmt(t.turn_ms, " ms") + " | retrieval " + fmt(t.retrieval_ms, " ms")
+    + " | tools " + fmt(t.tool_ms, " ms") + " | model " + fmt(t.model_ms, " ms")
+    + " | model calls " + t.model_calls));
+  return row;
+}
+
+function section(title, node) {
+  const wrap = document.createDocumentFragment();
+  wrap.appendChild(el("div", "label", title));
+  wrap.appendChild(node);
+  return wrap;
+}
+
+function renderTurn(record) {
+  const card = el("div", "turn");
+  card.appendChild(chips(record));
+  card.appendChild(el("p", "q", record.query));
+
+  const r = record.retrieval;
+  const scores = el("div", "scores");
+  if (!r.sections.length) {
+    scores.appendChild(el("div", "raw", "nothing retrieved"));
+  }
+  r.sections.forEach(function (s) {
+    const row = el("div", "score-row");
+    row.appendChild(el("span", "mono", s.label + (s.superseded ? " (replaced " + s.superseded + ")" : "")));
+    row.appendChild(el("span", "bar", s.score));
+    const parts = [];
+    if (s.keyword_score !== undefined) parts.push("keyword " + s.keyword_score);
+    if (s.semantic_score !== undefined) parts.push("semantic " + s.semantic_score);
+    if (s.rerank_score !== undefined) parts.push("rerank " + s.rerank_score);
+    row.appendChild(el("span", "raw", (parts.length ? parts.join(" | ") + "  " : "") + s.excerpt));
+    scores.appendChild(row);
+  });
+  card.appendChild(section("retrieved sections (method " + (r.method || "tfidf") + ", coverage " + r.coverage
+    + ", anchors " + (r.anchors.join(", ") || "none") + ")", scores));
+
+  if (record.tool_calls.length) {
+    const box = el("div");
+    record.tool_calls.forEach(function (c) {
+      const d = el("details");
+      const s = el("summary");
+      s.textContent = c.name + " " + JSON.stringify(c.args) + "  ->  " + (c.ok ? "ok" : "failed")
+        + " (" + c.attempts + " attempt" + (c.attempts === 1 ? "" : "s") + ")";
+      d.appendChild(s);
+      const pre = el("pre");
+      pre.textContent = JSON.stringify(c.result, null, 2);
+      d.appendChild(pre);
+      box.appendChild(d);
+    });
+    card.appendChild(section("tool calls", box));
+  } else {
+    card.appendChild(section("tool calls", el("div", "raw", "none")));
+  }
+
+  if (record.approval) {
+    const a = record.approval;
+    card.appendChild(section("approval", el("div", "raw",
+      "order " + a.order_id + " | amount " + a.amount + " | fee " + a.fee
+      + " | state " + a.status + " | human approved: " + a.human_approved)));
+  }
+
+  const checks = record.checks;
+  const fired = Object.keys(checks.wording);
+  const checkText = (checks.engine.length ? checks.engine.join("; ") : "no engine override")
+    + (fired.length ? " | wording checks that fired: " + fired.join(", ") : " | no wording check fired")
+    + (checks.assessment ? " | engine said " + checks.assessment.reason_code
+        + " amount " + checks.assessment.amount + " fee " + checks.assessment.fee : "");
+  card.appendChild(section("checks that fired in code", el("div", "raw", checkText)));
+
+  card.appendChild(section("citations", el("div", "mono", record.citations.join(", ") || "none")));
+
+  if (record.escalations.length) {
+    const box = el("div");
+    record.escalations.forEach(function (e) {
+      box.appendChild(el("div", "raw", e.reason_code + " (" + (e.order_id || "no order") + "): " + e.detail));
+    });
+    card.appendChild(section("escalation", box));
+  }
+
+  if (record.injection.length) {
+    card.appendChild(section("injection flags",
+      el("div", "mono", record.injection.map(function (f) { return f.source + ":" + f.pattern; }).join(", "))));
+  }
+
+  if (record.grounding) {
+    const box = el("div");
+    record.grounding.checks.forEach(function (c) {
+      box.appendChild(el("div", "raw", (c.ok ? "pass  " : "FAIL  ") + c.check + " - " + c.detail));
+    });
+    card.appendChild(section("grounding (" + (record.grounding.ok ? "every check passed" : "failed: "
+      + record.grounding.failures.join(", ")) + ")", box));
+  }
+
+  card.appendChild(section("final answer", el("div", "reply", record.reply)));
+  if (record.raw_reply) {
+    card.appendChild(section("before the wording checks", el("div", "reply raw", record.raw_reply)));
+  }
+  if (record.tokens) {
+    card.appendChild(section("tokens reported by the model",
+      el("div", "raw", record.tokens.prompt + " prompt + " + record.tokens.output + " output = " + record.tokens.total)));
+  }
+  return card;
+}
+
+async function showSession(sessionId) {
+  const host = document.getElementById("turns");
+  host.textContent = "";
+  const data = await getJSON("/api/trace/" + encodeURIComponent(sessionId));
+  document.getElementById("turns-meta").textContent = data.turns.length + " turn(s) | " + data.session_id;
+  if (!data.turns.length) {
+    host.appendChild(el("div", "empty", "That conversation has no traced turns."));
+    return;
+  }
+  data.turns.forEach(function (record) { host.appendChild(renderTurn(record)); });
+}
+
+(async function boot() {
+  try {
+    renderMetrics(await getJSON("/api/metrics"));
+  } catch (err) {
+    document.getElementById("metrics").textContent = "metrics unavailable: " + err.message;
+  }
+  try {
+    const data = await getJSON("/api/trace");
+    renderSessions(data.sessions, showSession);
+    if (data.sessions.length) {
+      document.getElementById("sessions").firstChild.click();
+    }
+  } catch (err) {
+    document.getElementById("sessions-empty").textContent = "trace unavailable: " + err.message;
+  }
+})();
+</script>
+</body>
+</html>

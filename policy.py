@@ -20,6 +20,19 @@ ABSOLUTE_CAP = 25000                          # REFUND-POLICY 7
 FRAUD_AMOUNT = 10000                          # FRAUD-ESCALATION 1
 FRAUD_REFUNDS_IN_30D = 3                      # FRAUD-ESCALATION 2
 
+# A section that a dated addendum replaces. Retrieval reads this so a question about the fee can
+# never be answered from the section the addendum replaced: REFUND-POLICY 5 still says 15% and it
+# still ranks first for that question, which is exactly how a stale figure reaches a customer.
+SUPERSEDED_BY = {
+    ("REFUND-POLICY", "5"): ("ADDENDUM-2026-03-01", "2"),
+}
+
+
+def replacement_for(doc, section):
+    """The (doc, section) that replaces this one, or None."""
+    return SUPERSEDED_BY.get((doc, str(section)))
+
+
 DEFECT_WORDS = (
     "defect", "defective", "damaged", "broken", "faulty",
     "not working", "doesn't work", "does not work", "dead on arrival", "bent",

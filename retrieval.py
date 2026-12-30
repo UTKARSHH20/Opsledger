@@ -8,8 +8,12 @@ Coverage is the share of the question's weight that the best section actually ma
 the gate for "I don't know": below MIN_COVERAGE the agent abstains instead of guessing.
 """
 import math
+import os
 import re
 from pathlib import Path
+
+import embeddings
+import policy
 
 DOCS_DIR = Path(__file__).with_name("docs")
 MIN_COVERAGE = 0.30          # tuned against the eval suite; see README
@@ -134,3 +138,181 @@ def search(query, k=4):
 def sufficient(result):
     """The "I don't know" gate. Both conditions must hold before the agent answers from policy."""
     return bool(result["anchors"]) and result["coverage"] >= MIN_COVERAGE
+
+
+# --------------------------------------------------------------------------- the hybrid path
+# search() above is the fallback and it is unchanged. Everything below is additive: it combines the
+# keyword score with a vector similarity, then reranks the best candidates, and it degrades to
+# search() the moment the vectors are unavailable or the query cannot be embedded.
+#
+# The mode is chosen once, from OPSLEDGER_RETRIEVAL (hybrid | semantic | tfidf, default hybrid).
+MODE = (os.environ.get("OPSLEDGER_RETRIEVAL") or "hybrid").strip().lower()
+WEIGHT_KEYWORD = 0.65       # share of the combined score that comes from TF-IDF
+WEIGHT_SEMANTIC = 0.35      # and from the section vector
+RERANK_POOL = 8             # how many candidates the phrase rerank looks at
+RERANK_WEIGHT = 0.2         # share of the final score that comes from phrase overlap
+SUPERSEDE_SECTIONS = True   # swap a replaced section for the one that replaced it
+
+
+def _phrase_overlap(query, text):
+    """Share of the question's word pairs that appear in the section, 0..1.
+
+    A signal a bag of words cannot see: "return window" in that order is stronger evidence than the
+    same two words far apart, and it is what separates the section that answers the question from
+    the section that merely mentions its words.
+    """
+    words = [w for w in re.findall(r"[a-z0-9]+", (query or "").lower()) if w not in STOP]
+    pairs = ["%s %s" % pair for pair in zip(words, words[1:])]
+    if not pairs:
+        return 0.0
+    body = " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+    return sum(1 for pair in pairs if pair in body) / float(len(pairs))
+
+
+def _keyword_scores(query):
+    """Keyword score per section label, plus the coverage and anchors the gate needs."""
+    result = search(query, k=len(CHUNKS))
+    return {c["label"]: c["score"] for c in result["chunks"]}, result
+
+
+def _row(chunk, score, keyword=None, semantic=None, rerank=None, superseded=None):
+    row = {"doc": chunk["doc"], "section": chunk["section"], "title": chunk["title"],
+           "label": chunk["label"], "text": chunk["text"], "score": round(score, 4)}
+    if keyword is not None:
+        row["keyword_score"] = round(keyword, 4)
+    if semantic is not None:
+        row["semantic_score"] = round(semantic, 4)
+    if rerank is not None:
+        row["rerank_score"] = round(rerank, 4)
+    if superseded:
+        row["superseded"] = superseded
+    return row
+
+
+def search_semantic(query, k=4):
+    """Vector similarity only. Raises embeddings.EmbeddingError if the query cannot be embedded."""
+    vecs = embeddings.vectors()
+    if not vecs:
+        raise embeddings.EmbeddingError("no section vectors")
+    qvec = embeddings.embed_query(query)
+    scored = []
+    for chunk in CHUNKS:
+        similarity = embeddings.cosine(qvec, vecs.get(chunk["label"]) or [])
+        if similarity > 0:
+            scored.append((similarity, chunk))
+    if not scored:
+        raise embeddings.EmbeddingError("no section is similar to this question")
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    chunks = [_row(chunk, score, semantic=score) for score, chunk in scored[:k]]
+    return {"chunks": chunks, "coverage": round(min(scored[0][0], 1.0), 4),
+            "anchors": sorted(set(_tokens(query)) & ANCHORS)}
+
+
+def search_hybrid(query, k=4, rerank=True):
+    """Keyword and vector scores combined, then the best few reranked on phrase overlap.
+
+    coverage and anchors are the keyword ones, on purpose: they are the "I don't know" gate, and
+    the gate must not move because the ranking method changed.
+    """
+    keyword, base = _keyword_scores(query)
+    vecs = embeddings.vectors()
+    if not vecs:
+        raise embeddings.EmbeddingError("no section vectors")
+    qvec = embeddings.embed_query(query)
+
+    scored = []
+    for chunk in CHUNKS:
+        label = chunk["label"]
+        kw = keyword.get(label, 0.0)
+        semantic = max(0.0, embeddings.cosine(qvec, vecs.get(label) or []))
+        scored.append({"chunk": chunk, "keyword": kw, "semantic": semantic,
+                       "combined": WEIGHT_KEYWORD * kw + WEIGHT_SEMANTIC * semantic})
+    if not scored:
+        raise embeddings.EmbeddingError("no sections to score")
+
+    if rerank:
+        pool = sorted(scored, key=lambda row: row["combined"], reverse=True)[:RERANK_POOL]
+        for row in pool:
+            row["rerank"] = ((1.0 - RERANK_WEIGHT) * row["combined"]
+                             + RERANK_WEIGHT * _phrase_overlap(query, row["chunk"]["text"]))
+
+    ordered = sorted(scored, key=lambda row: row.get("rerank", row["combined"]), reverse=True)
+    chunks = [_row(row["chunk"], row.get("rerank", row["combined"]),
+                   keyword=row["keyword"], semantic=row["semantic"], rerank=row.get("rerank"))
+              for row in ordered[:k]]
+    return {"chunks": chunks, "coverage": base["coverage"], "anchors": base["anchors"]}
+
+
+def _by_label(label):
+    for chunk in CHUNKS:
+        if chunk["label"] == label:
+            return chunk
+    return None
+
+
+def apply_supersession(result):
+    """Swap a section that a dated addendum replaced for the section that replaced it.
+
+    REFUND-POLICY 5 says 15% and still ranks first for a question about the fee, so quoting it
+    answers with a figure the addendum replaced. The replacement keeps the position and the score,
+    which keeps the citation honest: the answer cites the section that is actually in force.
+    """
+    if not SUPERSEDE_SECTIONS:
+        return result
+    chunks = result.get("chunks") or []
+    present = {c["label"] for c in chunks}
+    kept = []
+    for chunk in chunks:
+        replacement = policy.replacement_for(chunk["doc"], chunk["section"])
+        if not replacement:
+            kept.append(chunk)
+            continue
+        label = "%s \u00a7%s" % replacement
+        if label in present:                 # already there: drop the replaced one
+            continue
+        fresh = _by_label(label)
+        if fresh is None:                    # nothing to swap in: leave the evidence alone
+            kept.append(chunk)
+            continue
+        swapped = dict(chunk)
+        for key in ("doc", "section", "title", "text", "label"):
+            swapped[key] = fresh[key]
+        swapped["superseded"] = chunk["label"]
+        kept.append(swapped)
+        present.add(label)
+    result["chunks"] = kept
+    return result
+
+
+def retrieve(query, k=3, mode=None):
+    """The one entry point the agent uses.
+
+    Picks the mode, falls back to TF-IDF with the reason recorded when the vectors cannot be used,
+    then applies supersession. The result says which method produced it and whether it fell back,
+    so the trace can show it and the study can measure it.
+    """
+    wanted = (mode or MODE or "tfidf").strip().lower()
+    result = None
+    fallback = False
+    reason = ""
+
+    if wanted in ("hybrid", "semantic"):
+        try:
+            result = search_hybrid(query, k) if wanted == "hybrid" else search_semantic(query, k)
+            result["method"] = wanted
+        except embeddings.EmbeddingError as exc:
+            fallback, reason = True, str(exc)
+        except Exception as exc:              # noqa: BLE001 - any failure means use the fallback
+            fallback, reason = True, "%s: %s" % (type(exc).__name__, exc)
+
+    if result is None:
+        result = search(query, k)
+        result["method"] = "tfidf"
+        if wanted != "tfidf":
+            fallback = True
+            reason = reason or "vectors unavailable"
+
+    result["fallback"] = fallback
+    result["fallback_reason"] = reason
+    result["requested_mode"] = wanted
+    return apply_supersession(result)

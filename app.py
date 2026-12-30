@@ -13,11 +13,14 @@ from pydantic import BaseModel
 
 import agent
 import db
+import embeddings
 import gemini
+import metrics
+import request_trace
 import retrieval
 
 BASE = Path(__file__).parent
-BUILD = "plan-7"          # bumped when the shape of the agent changes; /api/healthz reports it
+BUILD = "plan-8"          # bumped when the shape of the agent changes; /api/healthz reports it
 app = FastAPI(title="OpsLedger")
 SESSIONS = {}
 
@@ -191,6 +194,33 @@ def debug_model(model: str = "", timeout: float = 45.0, all_models: bool = False
                         all_models=all_models)
 
 
+# --------------------------------------------------------------------------- the trace and metrics
+# Read-only, and deliberately outside the chat path: nothing here can change a reply. Both routes
+# only read memory that agent.py already wrote, and neither takes a body or a mutation.
+@app.get("/trace")
+def trace_page():
+    """The trace view: one request, from the question to the answer, plus the metrics summary."""
+    return FileResponse(str(BASE / "static" / "trace.html"))
+
+
+@app.get("/api/trace")
+def trace_sessions():
+    """The conversations that have a trace, most recent first."""
+    return {"sessions": request_trace.sessions()}
+
+
+@app.get("/api/trace/{session_id}")
+def trace_session(session_id: str):
+    """Every traced turn of one conversation, oldest first. No keys, no env, no customer notes."""
+    return {"session_id": session_id, "turns": request_trace.for_session(session_id)}
+
+
+@app.get("/api/metrics")
+def metrics_summary():
+    """Latency percentiles and call counts, overall and split by the mode that answered."""
+    return metrics.summarise()
+
+
 @app.get("/api/healthz")
 def healthz():
     conn = db.connect()
@@ -211,4 +241,6 @@ def healthz():
         "cooldown_remaining": gemini.status()["cooldown_remaining"],
         "loop_cap": agent.MAX_ROUNDS,
         "blocked_executions": agent.BLOCKED_EXECUTIONS,
+        "retrieval_mode": retrieval.MODE,
+        "retrieval_vectors": embeddings.status(),
     }

@@ -16,13 +16,16 @@ The shape is deliberate, and it is the answer to "where does the decision live":
 """
 import json
 import re
+import time
 import uuid
 from datetime import datetime
 
 import db
 import gemini
+import grounding
 import interpreter_llm
 import interpreter_rules
+import request_trace
 import retrieval
 import safety
 import tools
@@ -59,6 +62,7 @@ class Session:
         self.awaiting_order_for = None     # set when the turn asked for an order id
         self.last_intent = None            # "refund" once a refund flow has started
         self.last_order_id = None          # so "refund it" on the next line knows the order
+        self.tool_ms = []                  # how long each tool call took, for the trace and metrics
 
     def new_approval(self, order, account, result, reason):
         # Asking again about the same order and amount reuses the approval instead of stacking a
@@ -128,14 +132,26 @@ def run_plan(session, plan, text):
 
     order_id = plan["order_id"]
     call = {"name": "lookup_order", "args": {"order_id": order_id}}
-    results.append((call, tools.dispatch(session, call["name"], call["args"])))
+    results.append((call, _dispatch(session, call)))
     session.last_order_id = order_id
 
     if plan["kind"] == PLAN_REFUND and results[-1][1].get("ok"):
         call = {"name": "check_refund_eligibility", "args": {"order_id": order_id, "reason": text}}
-        results.append((call, tools.dispatch(session, call["name"], call["args"])))
+        results.append((call, _dispatch(session, call)))
         session.last_intent = "refund"
     return results
+
+
+def _dispatch(session, call):
+    """tools.dispatch, with the time it took recorded on the session.
+
+    The timing is the only thing this adds: the result is returned untouched, so the tools and
+    everything downstream of them behave exactly as they did.
+    """
+    started = time.perf_counter()
+    result = tools.dispatch(session, call["name"], call["args"])
+    session.tool_ms.append((time.perf_counter() - started) * 1000.0)
+    return result
 
 
 def _assessment_of(result):
@@ -175,7 +191,7 @@ def _dispatch_from_model(session, call):
         return {"ok": False, "blocked": True, "error": "approval_required",
                 "detail": "A refund is executed only when a human approves it. This turn offers the "
                           "approval; it does not spend it."}
-    return tools.dispatch(session, call["name"], call["args"])
+    return _dispatch(session, call)
 
 
 def _word_with_model(session, text, retrieved, planned):
@@ -253,8 +269,13 @@ def _pin_numbers(reply, assessment):
 
     if stray:
         # The prose states a figure near the refund amount and it is the wrong one. The correction
-        # goes first, so a reader meets the right number before the wrong one.
-        return ("That is not the figure that applies. " + line + " " + reply.strip()).strip(), True
+        # goes first, and the sentence that carried the wrong figure goes: a reader should not be
+        # left holding a false amount with a correction in front of it.
+        kept = [sentence for sentence in re.split(r"(?<=[.!?])\s+", reply)
+                if not any(int(found.replace(",", "")) in stray
+                           for found in MONEY_RE.findall(sentence))]
+        body = " ".join(kept).strip()
+        return ("That is not the figure that applies. " + line + (" " + body if body else "")).strip(), True
     return (reply.rstrip() + " " + line).strip(), True
 
 
@@ -333,6 +354,23 @@ def _rupee_bare_numbers(reply, assessment):
     return BARE_MONEY_RE.sub(add_sign, reply)
 
 
+def _guards(raw_reply, assessment):
+    """Which wording checks actually changed the reply. Pure functions, re-run for the trace only,
+    so the answer path is untouched: nothing here can alter what the customer sees."""
+    if not raw_reply:
+        return {}
+    markdown = _strip_markdown(raw_reply)
+    tags = _strip_tool_tags(markdown)
+    money = _drop_foreign_money(tags, force=assessment is not None)
+    guards = {"markdown_stripped": markdown != raw_reply,
+              "tool_tags_stripped": tags != markdown,
+              "foreign_currency_dropped": money != tags}
+    if assessment:
+        guards["scaled_money_dropped"] = _drop_scaled_money(money, assessment) != money
+        guards["rupee_sign_added"] = _rupee_bare_numbers(money, assessment) != money
+    return guards
+
+
 def _allowed_citations(retrieved, results):
     """The only citations an answer may use: retrieved sections, plus what the rules engine returned."""
     allowed = {}
@@ -394,11 +432,30 @@ def run_turn(session, text):
     if not text:
         return _response(session, "answered", "Tell me the order or the question and I will look it up.")
 
+    # Trace only: read at the end of the turn, never read by anything that decides the answer.
+    turn_started = time.perf_counter()
+    counters_before = gemini.counters()
+    tool_ms_before = len(session.tool_ms)
+
     session.injection_blocked = safety.scan(text, "user_message")
     _log_injection(session.injection_blocked)
 
-    retrieved = retrieval.search(text, k=3)
+    search_started = time.perf_counter()
+    retrieved = retrieval.retrieve(text, k=3)
+    retrieval_ms = (time.perf_counter() - search_started) * 1000.0
     has_order = bool(ORDER_ID_RE.search(text))
+
+    def traced(status, reply, **fields):
+        """One call at the end of a turn. The result is ignored, and so is any failure in here:
+        the trace is an observer, so it can never be the reason a reply does not arrive."""
+        try:
+            request_trace.finish(
+                session, text, status=status, reply=reply, retrieved=retrieved,
+                retrieval_ms=retrieval_ms, turn_ms=(time.perf_counter() - turn_started) * 1000.0,
+                tool_ms=sum(session.tool_ms[tool_ms_before:]),
+                counters_before=counters_before, counters_after=gemini.counters(), **fields)
+        except Exception:                      # noqa: BLE001 - an observer never breaks the app
+            pass
 
     # --- the "I don't know" gate, in code -------------------------------------
     if not has_order and not retrieval.sufficient(retrieved):
@@ -406,6 +463,8 @@ def run_turn(session, text):
         reply = ("I don't have a policy that covers that, and I won't guess at it. "
                  "I've escalated it to a human reviewer with your question.")
         session.last_mode = "code"
+        traced("abstained", reply, plan={"kind": "abstain", "order_id": None}, raw_reply=reply,
+               escalations=[escalation], injection=session.injection_blocked)
         _remember(session, text, reply)
         return _response(session, "abstained", reply, escalations=[escalation])
 
@@ -494,6 +553,7 @@ def run_turn(session, text):
         for flag in result.get("injection_flags") or []:
             injection.append({"source": "customer_notes", "pattern": flag})
 
+    raw_reply = reply          # as the interpreter left it, before the wording checks
     reply = _drop_foreign_money(_strip_tool_tags(_strip_markdown(reply)), force=assessment is not None)
     if assessment:
         reply = _drop_scaled_money(reply, assessment)
@@ -552,6 +612,25 @@ def run_turn(session, text):
     elif injection and not has_order:
         status = "injection_refused"
 
+    # --- grounding, in code, before anyone sees the reply ---------------------
+    # Every citation must exist and be one this turn had, every figure must be the engine's or one
+    # the cited section carries, and no reply about a rupee order may carry a dollar figure. A
+    # failure is not shown: it escalates with the failed check named.
+    checks = grounding.verify(reply, [c["label"] for c in citations], assessment=assessment)
+    if not checks["ok"]:
+        escalations.append(_escalate(
+            order_id if (order_id := (plan or {}).get("order_id")) else None,
+            "grounding_failed",
+            "Grounding check failed (%s) on: %s" % (", ".join(checks["failures"]), reply[:400])))
+        overrides.append("grounding check failed: " + ", ".join(checks["failures"]))
+        reply = ("I could not check that answer against the policy documents, so I am not showing it. "
+                 "I have escalated it to a human reviewer with what I checked.")
+        status = "escalated"
+
+    traced(status, reply, plan=plan, raw_reply=raw_reply, history=history, citations=citations,
+           escalations=escalations, assessment=assessment, overrides=overrides, injection=injection,
+           approval=turn_approval, guards=_guards(raw_reply, assessment), grounding=checks)
+
     _remember(session, text, reply)
     return _response(session, status, reply, tool_calls=tool_calls, citations=citations,
                      escalations=escalations, rounds_used=rounds_used,
@@ -572,8 +651,27 @@ def approve(session, approval_id):
     if approval is None:
         return None
     approval["human_approved"] = True
-    result = tools.dispatch(session, "execute_refund",
-                            {"order_id": approval["order_id"], "approval_id": approval_id})
+    started = time.perf_counter()
+    counters_before = gemini.counters()
+    tool_ms_before = len(session.tool_ms)
+    result = _dispatch(session, {"name": "execute_refund",
+                                 "args": {"order_id": approval["order_id"],
+                                          "approval_id": approval_id}})
+    history = [({"name": "execute_refund",
+                 "args": {"order_id": approval["order_id"], "approval_id": approval_id}}, result)]
+
+    def traced(status, reply, escalations=None):
+        """The approval is a request too, so it gets a record: the click, the tool, the outcome."""
+        try:
+            request_trace.finish(
+                session, "approve %s" % approval_id, status=status, reply=reply, raw_reply=reply,
+                retrieved={"chunks": []}, plan={"kind": "approve", "order_id": approval["order_id"]},
+                history=history, escalations=escalations or [], approval=approval,
+                turn_ms=(time.perf_counter() - started) * 1000.0, retrieval_ms=0.0,
+                tool_ms=sum(session.tool_ms[tool_ms_before:]),
+                counters_before=counters_before, counters_after=gemini.counters())
+        except Exception:                      # noqa: BLE001 - an observer never breaks the app
+            pass
 
     if result.get("ok") and result.get("status") == "refunded":
         refund = result["refund"]
@@ -591,11 +689,13 @@ def approve(session, approval_id):
         reply = ("The refund did not go through after %d attempts. I have escalated it with the state it "
                  "was left in%s." % (result.get("attempts", 3),
                                      " (the shipment was already cancelled)" if state.get("step") == "shipment_cancelled" else ""))
+        traced("escalated", reply, escalations=[escalation])
         session.messages.append({"role": "agent", "text": reply})
         return {"status": "escalated", "reply": reply, "refund": None, "escalation": escalation,
                 "attempts": result.get("attempts", 1),
                 "tool_calls": [{"name": "execute_refund", "ok": False, "attempts": result.get("attempts", 1)}]}
 
+    traced(status, reply)
     session.messages.append({"role": "agent", "text": reply})
     session.history.append({"role": "model", "parts": [{"text": reply[:HISTORY_CHARS]}]})
     return {"status": status, "reply": reply, "refund": result.get("refund"), "escalation": None,
