@@ -200,7 +200,17 @@ def _parse(data):
             continue                      # thinking models emit these; they are not the answer
         if "functionCall" in part:
             fc = part["functionCall"]
-            calls.append({"name": fc.get("name"), "args": fc.get("args") or {}})
+            call = {"name": fc.get("name"), "args": fc.get("args") or {}}
+            # Gemini 3 and later stamp an opaque thoughtSignature on the part that carries a
+            # function call. It has to go back with that part when we continue the conversation,
+            # or the next round is rejected with "Function call is missing a thought_signature".
+            # Not every response has one, and a made-up value is worse than none, so it is copied
+            # only when it is really there.
+            if part.get("thoughtSignature"):
+                call["thought_signature"] = part["thoughtSignature"]
+            if fc.get("id"):
+                call["id"] = fc["id"]      # when the model labels a call, the response must match it
+            calls.append(call)
         elif "text" in part:
             text += part["text"]
     return {"text": text.strip(), "function_calls": calls}

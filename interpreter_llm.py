@@ -51,9 +51,8 @@ class LLMInterpreter:
 
     def next(self, results):
         if results:
-            call_parts = [{"functionCall": {"name": call["name"], "args": call["args"]}} for call, _ in results]
-            response_parts = [{"functionResponse": {"name": call["name"], "response": _safe(result)}}
-                              for call, result in results]
+            call_parts = [_call_part(call) for call, _ in results]
+            response_parts = [_response_part(call, result) for call, result in results]
             self.contents.append({"role": "model", "parts": call_parts})
             self.contents.append({"role": "user", "parts": response_parts})
 
@@ -70,6 +69,29 @@ _KEEP = (
     "reason_code", "explanation", "approval", "order", "account", "shipment", "prior_refunds",
     "untrusted_notes", "injection_flags", "attempts", "refund", "attempt_state",
 )
+
+
+def _call_part(call):
+    """Rebuild the model's function-call part exactly as it came back, signature included.
+
+    The signature belongs to the part, not to the call, and it is what lets the model continue a
+    tool turn on Gemini 3 and later. Several calls in one response each carry their own.
+    """
+    function_call = {"name": call["name"], "args": call["args"]}
+    if call.get("id"):
+        function_call["id"] = call["id"]
+    part = {"functionCall": function_call}
+    if call.get("thought_signature"):
+        part["thoughtSignature"] = call["thought_signature"]
+    return part
+
+
+def _response_part(call, result):
+    """The function result, labelled with the call id when the model gave one."""
+    response = {"name": call["name"], "response": _safe(result)}
+    if call.get("id"):
+        response["id"] = call["id"]
+    return {"functionResponse": response}
 
 
 def _safe(result):

@@ -303,12 +303,23 @@ interpreter, with the header badge saying `rule fallback`. A key from a fresh pr
 enabled, or a model your key can actually reach brings the model straight back with no code change.
 On normal use the free tier is not the thing that runs out first; a wrong model name is.
 
+**Thought signatures.** Gemini 3 and later attach an opaque `thoughtSignature` to the part that
+carries a function call, and it has to go back on that same part when the turn continues. Rebuild
+the part from name and arguments only, as this did at first, and the second round of every
+tool-using turn is rejected with 400 "Function call is missing a thought_signature". `_parse()` in
+`gemini.py` keeps the signature with the call it belongs to, `_call_part()` in
+`interpreter_llm.py` puts it back on the part it came from, and a response that has none gets none
+invented. `evals/test_model_wiring.py` covers all three shapes: a signature, no signature, and two
+calls in one response carrying different signatures.
+
 **What a turn costs.** A policy question is one call, about 2.9 KB of request, roughly 700 tokens.
 A refund turn is three calls (lookup, eligibility, answer) totalling about 11.4 KB, roughly 2,850
 tokens, because `generateContent` is stateless and every round resends the system prompt, the tool
 declarations and the evidence. Three things keep that down: evidence is capped at three sections
 of 400 characters, conversation history at three turns of 500 characters, and a tool result goes
-back to the model trimmed to its decision and citation labels, without the audit trail.
+back to the model trimmed to its decision and citation labels, without the audit trail. On top of
+that, a real thought signature adds an opaque blob of a few hundred bytes to a few kilobytes per
+tool round; it is not optional, so it is not counted as waste.
 
 **Timeouts, because a slow model is not a dead one.** `generateContent` sends no bytes until it is
 finished, so a model that thinks for 30 seconds looks exactly like a network that dropped. The

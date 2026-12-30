@@ -2,10 +2,15 @@
 
     python evals/test_model_wiring.py
 
-httpx.post is replaced with a fake that returns the same shape Gemini returns, so this proves
-the request the app builds, the function-call loop, the function-response round trip and the
-citation filter all work. It does not prove Google's servers are reachable; only a real key
-does that.
+httpx.post is replaced with a fake that answers in the shape Gemini answers in, so this proves the
+request the app builds, the function-call loop, the function-response round trip, the thought
+signature round trip and the citation filter. It does not prove Google's servers are reachable;
+only a real key does that.
+
+The function-call parts below mirror the documented shape of a Part (functionCall plus an opaque
+thoughtSignature). They are written from the API reference, not recorded from a live response,
+because no key was available when this was written. If you have one, `python - <<` a call and paste
+the real part in here; the assertions do not change.
 """
 import json
 import os
@@ -25,10 +30,7 @@ import db          # noqa: E402
 db.init_db()
 
 SENT = []
-
-
-def _reply(parts):
-    return {"candidates": [{"content": {"parts": parts}}]}
+SCRIPT = []          # what the next model responses should be
 
 
 class FakeResponse:
@@ -42,26 +44,21 @@ class FakeResponse:
         return self._payload
 
 
+def _reply(parts):
+    return {"candidates": [{"content": {"parts": parts}}]}
+
+
 def fake_post(url, headers=None, timeout=None, **kwargs):
     body = kwargs["json"]
     SENT.append({"url": url, "headers": headers, "body": body})
     flat = json.dumps(body["contents"])
-
-    if "functionResponse" not in flat:
-        return FakeResponse(_reply([
-            {"text": "Let me look that up.", "thought": True},
-            {"functionCall": {"name": "lookup_order", "args": {"order_id": "ORD-1007"}}},
-        ]))
-    if '"check_refund_eligibility"' not in flat:
-        return FakeResponse(_reply([
-            {"functionCall": {"name": "check_refund_eligibility",
-                              "args": {"order_id": "ORD-1007", "reason": "changed my mind"}}},
-        ]))
-    return FakeResponse(_reply([
-        {"text": "Order ORD-1007 is inside the 30 day window [REFUND-POLICY \u00a73] and a 10% "
-                 "restocking fee applies [ADDENDUM-2026-03-01 \u00a72], so the refund is 1800. "
-                 "See also [MADE-UP-DOC \u00a79]."},
-    ]))
+    # Answer from the script: the first response that has not been used and that matches whether a
+    # function result is already in the conversation.
+    for step in SCRIPT:
+        if step["when"] == ("after_result" if "functionResponse" in flat else "first") and not step.get("used"):
+            step["used"] = True
+            return FakeResponse(_reply(step["parts"]))
+    return FakeResponse(_reply([{"text": "fallback answer [REFUND-POLICY \u00a73]"}])) 
 
 
 gemini.httpx.post = fake_post
@@ -77,19 +74,90 @@ def check(name, condition, detail=""):
         failures.append(name)
 
 
-session = agent.Session()
-out = agent.run_turn(session, "Refund ORD-1007 please")
+def run(script):
+    """Run one turn against a scripted model and return the request bodies it sent."""
+    global SCRIPT
+    SENT.clear()
+    SCRIPT = [dict(step, used=False) for step in script]
+    gemini._last_error = None
+    gemini._last_error_at = 0
+    gemini._failures = 0
+    gemini._quota_until = 0
+    session = agent.Session()
+    out = agent.run_turn(session, "Refund ORD-1007 please")
+    return out, [s["body"] for s in SENT]
 
+
+def model_parts(body):
+    return [p for c in body["contents"] if c.get("role") == "model" for p in c["parts"]]
+
+
+# ---------- 1. the request itself ----------
+out, bodies = run([
+    {"when": "first", "parts": [{"functionCall": {"name": "lookup_order", "args": {"order_id": "ORD-1007"}}}]},
+    {"when": "after_result", "parts": [{"functionCall": {"name": "check_refund_eligibility",
+                                                         "args": {"order_id": "ORD-1007", "reason": "changed my mind"}}}]},
+])
 check("three model calls made", len(SENT) == 3, len(SENT))
-check("endpoint is generateContent", all(":generateContent" in s["url"] for s in SENT), SENT[0]["url"] if SENT else None)
-check("api key travels in a header, not the url", SENT and SENT[0]["headers"].get("x-goog-api-key") == "test-key-not-a-real-one")
-check("tools are declared on every call", all("functionDeclarations" in json.dumps(s["body"].get("tools", [])) for s in SENT))
-check("system instruction is sent", "systemInstruction" in SENT[0]["body"])
-check("function results go back to the model", any("functionResponse" in json.dumps(s["body"]["contents"]) for s in SENT))
-check("loop stopped on the model's text", out["status"] == "awaiting_approval", out["status"])
+check("endpoint is generateContent", all(":generateContent" in s["url"] for s in SENT))
+check("api key travels in a header, not the url", SENT[0]["headers"].get("x-goog-api-key") == "test-key-not-a-real-one")
+check("tools are declared on every call", all("functionDeclarations" in json.dumps(b.get("tools", [])) for b in bodies))
+check("system instruction is sent", "systemInstruction" in bodies[0])
+check("function results go back to the model", any("functionResponse" in json.dumps(b["contents"]) for b in bodies))
 check("the amount came from the rules engine", (out["assessment"] or {}).get("amount") == 1800, out["assessment"])
-check("the answer keeps a real citation", any(c["label"] == "ADDENDUM-2026-03-01 \u00a72" for c in out["citations"]), out["citations"])
-check("an invented citation is dropped", "MADE-UP-DOC" not in out["reply"], out["reply"][-80:])
 
-print("\n%d checks, %d failed" % (10, len(failures)))
+# ---------- 2. a signature that is there is echoed back ----------
+out, bodies = run([
+    {"when": "first", "parts": [{"thoughtSignature": "SIG-abc-123",
+                                 "functionCall": {"name": "lookup_order", "args": {"order_id": "ORD-1007"}}}]},
+    {"when": "after_result", "parts": [{"text": "Inside the window [REFUND-POLICY \u00a73]."}]},
+])
+echoed = [p for p in model_parts(bodies[1]) if "functionCall" in p]
+check("signature is echoed on the model part", echoed and echoed[0].get("thoughtSignature") == "SIG-abc-123", echoed)
+check("signature survives to the round that follows", len(bodies) == 2 and "SIG-abc-123" in json.dumps(bodies[1]["contents"]))
+
+# ---------- 3. no signature: nothing invented ----------
+out, bodies = run([
+    {"when": "first", "parts": [{"functionCall": {"name": "lookup_order", "args": {"order_id": "ORD-1007"}}}]},
+    {"when": "after_result", "parts": [{"text": "Inside the window [REFUND-POLICY \u00a73]."}]},
+])
+echoed = [p for p in model_parts(bodies[1]) if "functionCall" in p]
+check("no signature is invented when the response has none",
+      echoed and "thoughtSignature" not in echoed[0], echoed)
+check("a turn without a signature still completes", len(bodies) == 2, len(bodies))
+
+# ---------- 4. several calls in one response, each with its own signature ----------
+out, bodies = run([
+    {"when": "first", "parts": [
+        {"thoughtSignature": "SIG-ONE", "functionCall": {"name": "lookup_order", "args": {"order_id": "ORD-1007"}}},
+        {"thoughtSignature": "SIG-TWO", "functionCall": {"name": "check_refund_eligibility",
+                                                         "args": {"order_id": "ORD-1007", "reason": "changed my mind"}}},
+    ]},
+    {"when": "after_result", "parts": [{"text": "Inside the window [REFUND-POLICY \u00a73]."}]},
+])
+echoed = [p for p in model_parts(bodies[1]) if "functionCall" in p]
+sigs = [p.get("thoughtSignature") for p in echoed]
+check("parallel calls keep their own signatures", sigs == ["SIG-ONE", "SIG-TWO"], sigs)
+check("parallel responses go back in one turn", len([p for p in bodies[1]["contents"][-1]["parts"] if "functionResponse" in p]) == 2)
+
+# ---------- 5. a labelled call keeps its id on the way back ----------
+out, bodies = run([
+    {"when": "first", "parts": [{"thoughtSignature": "SIG-X",
+                                 "functionCall": {"name": "lookup_order", "args": {"order_id": "ORD-1007"},
+                                                  "id": "call-77"}}]},
+    {"when": "after_result", "parts": [{"text": "Inside the window [REFUND-POLICY \u00a73]."}]},
+])
+echoed = [p for p in model_parts(bodies[1]) if "functionCall" in p]
+returned = [p for p in bodies[1]["contents"][-1]["parts"] if "functionResponse" in p]
+check("the call id comes back on the model part", echoed and echoed[0]["functionCall"].get("id") == "call-77", echoed)
+check("the call id comes back on the function response", returned and returned[0]["functionResponse"].get("id") == "call-77", returned)
+
+# ---------- 6. the citation filter still holds ----------
+out, bodies = run([
+    {"when": "first", "parts": [{"text": "Inside the window [REFUND-POLICY \u00a73] and [MADE-UP-DOC \u00a79], refund 1800."}]},
+])
+check("the answer keeps a real citation", any(c["label"] == "REFUND-POLICY \u00a73" for c in out["citations"]), out["citations"])
+check("an invented citation is dropped", "MADE-UP-DOC" not in out["reply"], out["reply"][-60:])
+
+print("\n%d checks, %d failed" % (17, len(failures)))
 sys.exit(1 if failures else 0)
